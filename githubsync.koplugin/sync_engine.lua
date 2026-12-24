@@ -12,6 +12,7 @@ Safety rules:
   * Deletes never leave download_dir.
 ]]
 
+local Auth = require("auth")
 local Compat = require("compat")
 local Config = require("config")
 local Fs = require("fsutil")
@@ -106,6 +107,43 @@ local function remote_join(folder, name)
         return name
     end
     return folder .. "/" .. name
+end
+
+function SyncEngine.format_repo_error(cfg, err)
+    if err == nil then
+        return nil
+    end
+    local msg = tostring(err)
+    if not msg:match("^GitHub HTTP 404") then
+        return err
+    end
+
+    cfg = cfg or {}
+    local repo_label = "the configured repository"
+    if type(cfg.owner) == "string" and cfg.owner ~= ""
+        and type(cfg.repo) == "string" and cfg.repo ~= "" then
+        repo_label = cfg.owner .. "/" .. cfg.repo
+    end
+
+    if cfg._auth_mode == "device_flow" then
+        local install_url = Auth.install_url_for_display(cfg.github_app_client_id)
+        return string.format(
+            "Repository %s not found (HTTP 404).\n\n"
+                .. "Either it does not exist, or the GitHub Sync app is not installed on it yet. "
+                .. "Install the app on %s at %s (Only select repositories), "
+                .. "or pick an accessible repo via Tools -> GitHub Sync -> Select repository.",
+            repo_label,
+            repo_label,
+            install_url
+        )
+    end
+
+    return string.format(
+        "Repository %s not found (HTTP 404).\n\n"
+            .. "Either it does not exist, or your Personal Access Token does not have "
+            .. "Contents: Read and write access to it.",
+        repo_label
+    )
 end
 
 function SyncEngine:ensure_api()
@@ -362,6 +400,7 @@ function SyncEngine:sync(_opts)
     -- 1. List remote EPUBs. Any failure aborts deletes.
     local remote_files, list_err = api:list_epubs()
     if not remote_files then
+        list_err = SyncEngine.format_repo_error(cfg, list_err)
         result.last_error = list_err
         state.last_error = list_err
         state.last_result = "Sync failed: " .. tostring(list_err)
@@ -491,7 +530,11 @@ function SyncEngine:test_connection()
     if not configured then
         return nil, cerr
     end
-    return self:ensure_api():test_connection()
+    local info, err = self:ensure_api():test_connection()
+    if not info then
+        return nil, SyncEngine.format_repo_error(self.config, err)
+    end
+    return info
 end
 
 return SyncEngine
