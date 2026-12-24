@@ -26,6 +26,7 @@ for file in \
     fsutil.lua \
     lua_parser.lua \
     config.lua \
+    auth.lua \
     github_api.lua \
     highlights.lua \
     sync_engine.lua \
@@ -39,8 +40,9 @@ do
     cp "$PLUGIN_SRC/$file" "$STAGE/githubsync.koplugin/$file"
 done
 
-# Never ship a real token file.
+# Never ship real token or auth files.
 rm -f "$STAGE/githubsync.koplugin/githubsync_config.lua"
+rm -f "$STAGE/githubsync.koplugin/githubsync_auth.json"
 
 ZIP="$DIST/githubsync.koplugin.zip"
 rm -f "$ZIP"

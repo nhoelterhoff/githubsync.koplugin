@@ -1,4 +1,6 @@
 dist/
 *.zip
 githubsync.koplugin/githubsync_config.lua
+githubsync.koplugin/githubsync_auth.json
+githubsync_auth.json
 .DS_Store

@@ -19,7 +19,10 @@ local _ = require("gettext")
 local T = require("ffi/util").template
 
 -- Plugin directory is on package.path while this file is loading.
+local Auth = require("auth")
+local Compat = require("compat")
 local Config = require("config")
+local GitHubAPI = require("github_api")
 local SyncEngine = require("sync_engine")
 local Updater = require("updater")
 local Fs = require("fsutil")
@@ -46,10 +49,33 @@ function GitHubSync:init()
     self.syncing = false
     self.updating = false
     self.update_applied_sha = nil
+    self._auth_session = nil
+    self._auth_cancelled = false
+    self._auth_poll_cb = nil
+    self._auth_dialog = nil
+    self._qr_dialog = nil
+end
+
+function GitHubSync:pluginDir()
+    return self.path or self.plugin_dir
+end
+
+function GitHubSync:makeAuth(cfg)
+    local client_id = cfg and cfg.github_app_client_id
+    if not client_id or client_id == "" then
+        client_id = Auth.DEFAULT_GITHUB_APP_CLIENT_ID
+    end
+    return Auth:new({
+        plugin_dir = self:pluginDir(),
+        client_id = client_id,
+    })
 end
 
 function GitHubSync:getOverrides()
     return {
+        owner = self.settings:readSetting("owner"),
+        repo = self.settings:readSetting("repo"),
+        branch = self.settings:readSetting("branch"),
         auto_sync = self.settings:readSetting("auto_sync"),
         auto_update = self.settings:readSetting("auto_update"),
         mirror_delete = self.settings:readSetting("mirror_delete"),
@@ -71,7 +97,7 @@ end
 
 function GitHubSync:loadConfig()
     local cfg, err = Config.load({
-        plugin_dir = self.path,
+        plugin_dir = self:pluginDir(),
         settings_dir = DataStorage:getSettingsDir(),
         overrides = self:getOverrides(),
     })
@@ -94,6 +120,10 @@ function GitHubSync:makeEngine()
     if not cfg then
         return nil, err
     end
+    local auth
+    if cfg._auth_mode == "device_flow" then
+        auth = self:makeAuth(cfg)
+    end
     local extra = {}
     local current = self:currentDocPath()
     if current then
@@ -101,6 +131,7 @@ function GitHubSync:makeEngine()
     end
     return SyncEngine:new{
         config = cfg,
+        auth = auth,
         state_path = self.state_path,
         settings_dir = DataStorage:getSettingsDir(),
         extra_docs = extra,
@@ -160,7 +191,8 @@ function GitHubSync:runSync(opts)
         if opts.manual then
             local msg = _(
                 "GitHub Sync is not configured yet.\n\n%1\n\n"
-                .. "Copy config.example.lua to settings/githubsync_config.lua and edit it on a computer."
+                .. "Use Tools → GitHub Sync → Sign in with GitHub, "
+                .. "or copy config.example.lua to settings/githubsync_config.lua."
             )
             self:showInfo(T(msg, tostring(cerr)))
         else
@@ -212,7 +244,7 @@ function GitHubSync:makeUpdater()
     end
     return Updater:new{
         config = cfg,
-        plugin_dir = self.path,
+        plugin_dir = self:pluginDir(),
         state_path = self.state_path,
     }
 end
@@ -421,7 +453,7 @@ end
 function GitHubSync:onLastSyncStatus()
     local engine = SyncEngine:new{ state_path = self.state_path }
     local state = engine:load_state()
-    local installed_ver = Updater.read_installed_version(self.plugin_dir)
+    local installed_ver = Updater.read_installed_version(self:pluginDir())
     local text
     if not state.last_sync then
         text = _("GitHub Sync has not run yet.")
@@ -434,7 +466,16 @@ function GitHubSync:onLastSyncStatus()
     end
     local cfg = self:loadConfig()
     if cfg then
-        text = text .. "\n\n" .. T(_("Config: %1"), cfg._source or "defaults")
+        if cfg.owner ~= "" and cfg.repo ~= "" then
+            text = text .. "\n\n" .. T(_("Repository: %1/%2 (%3)"), cfg.owner, cfg.repo, cfg.branch)
+        end
+        if cfg._auth_mode == "device_flow" then
+            local who = cfg._auth_login and ("@" .. cfg._auth_login) or _("GitHub App")
+            text = text .. "\n" .. T(_("Auth: Device Flow (%1)"), who)
+        elseif cfg._auth_mode == "pat" then
+            text = text .. "\n" .. _("Auth: Personal Access Token")
+        end
+        text = text .. "\n" .. T(_("Config: %1"), cfg._source or "defaults")
         text = text .. "\n" .. T(_("Download folder: %1"), cfg.download_dir)
     end
     local version_label = state.plugin_version or (installed_ver and ("v" .. installed_ver))
@@ -540,6 +581,379 @@ function GitHubSync:editDownloadDirFallback(touchmenu_instance)
     dialog:onShowKeyboard()
 end
 
+function GitHubSync:closeAuthDialogs()
+    if self._qr_dialog then
+        pcall(UIManager.close, UIManager, self._qr_dialog)
+        self._qr_dialog = nil
+    end
+    if self._auth_dialog then
+        pcall(UIManager.close, UIManager, self._auth_dialog)
+        self._auth_dialog = nil
+    end
+end
+
+function GitHubSync:cancelDeviceFlow(silent)
+    self._auth_cancelled = true
+    if self._auth_poll_cb then
+        pcall(UIManager.unschedule, UIManager, self._auth_poll_cb)
+        self._auth_poll_cb = nil
+    end
+    self._auth_session = nil
+    self:closeAuthDialogs()
+    if not silent then
+        self:showToast(_("GitHub sign-in cancelled"))
+    end
+end
+
+function GitHubSync:showDeviceFlowQR(url)
+    local QRMessage = Compat.try_require("ui/widget/qrmessage")
+    if not QRMessage then
+        self:showInfo(T(_("Open this URL on your phone or computer:\n%1"), url))
+        return
+    end
+    if self._qr_dialog then
+        pcall(UIManager.close, UIManager, self._qr_dialog)
+        self._qr_dialog = nil
+    end
+    local qr_widget
+    qr_widget = QRMessage:new{
+        text = url,
+        dismiss_callback = function()
+            if self._qr_dialog == qr_widget then
+                self._qr_dialog = nil
+            end
+        end,
+    }
+    self._qr_dialog = qr_widget
+    UIManager:show(qr_widget)
+end
+
+function GitHubSync:showDeviceFlowDialog(session)
+    self:closeAuthDialogs()
+    local uri = session.verification_uri or "https://github.com/login/device"
+    local qr_url = session.verification_uri_complete or uri
+    local display_uri = uri:gsub("^https?://", "")
+    local prompt = T(
+        _("Sign in with GitHub\n\n1. Open on your phone or computer:\n%1\n\n"
+            .. "2. Enter this code:\n\n    %2\n\nWaiting for authorization…"),
+        display_uri,
+        session.user_code
+    )
+
+    local QRMessage = Compat.try_require("ui/widget/qrmessage")
+    local ButtonDialog = Compat.try_require("ui/widget/buttondialog")
+    local ConfirmBox = Compat.try_require("ui/widget/confirmbox")
+
+    if ButtonDialog then
+        local buttons = {}
+        if QRMessage then
+            buttons[#buttons + 1] = {
+                {
+                    text = _("Show QR code"),
+                    callback = function()
+                        self:showDeviceFlowQR(qr_url)
+                    end,
+                },
+            }
+        end
+        buttons[#buttons + 1] = {
+            {
+                text = _("Cancel"),
+                callback = function()
+                    self:cancelDeviceFlow()
+                end,
+            },
+        }
+        self._auth_dialog = ButtonDialog:new{
+            title = prompt,
+            buttons = buttons,
+            tap_close_callback = function()
+                self:cancelDeviceFlow()
+            end,
+        }
+        UIManager:show(self._auth_dialog)
+    elseif ConfirmBox then
+        self._auth_dialog = ConfirmBox:new{
+            text = prompt,
+            ok_text = QRMessage and _("Show QR code") or _("OK"),
+            cancel_text = _("Cancel"),
+            ok_callback = function()
+                if QRMessage then
+                    self:showDeviceFlowQR(qr_url)
+                end
+            end,
+            cancel_callback = function()
+                self:cancelDeviceFlow()
+            end,
+        }
+        UIManager:show(self._auth_dialog)
+    else
+        self._auth_dialog = InfoMessage:new{
+            text = prompt,
+            dismiss_callback = function()
+                if self._auth_session then
+                    self:cancelDeviceFlow(true)
+                end
+            end,
+        }
+        UIManager:show(self._auth_dialog)
+    end
+end
+
+function GitHubSync:finishDeviceFlowSignIn(auth)
+    local cfg = self:loadConfig()
+    local api = GitHubAPI:new(cfg or Config.normalize({}), nil, auth)
+    local user = safe_call(api.get_authenticated_user, api)
+    local login = user and user.login or nil
+    if login and login ~= "" then
+        safe_call(auth.set_login, auth, login)
+    end
+
+    cfg = self:loadConfig()
+    if cfg and Config.is_configured(cfg) then
+        local who = login and ("@" .. login) or _("GitHub")
+        self:showInfo(T(
+            _("Signed in as %1.\n\nUsing configured repository: %2/%3 (%4).\n\n"
+                .. "You can switch repositories anytime via Tools → GitHub Sync → Select repository."),
+            who,
+            cfg.owner,
+            cfg.repo,
+            cfg.branch
+        ))
+        return
+    end
+
+    if login and login ~= "" then
+        self:showToast(T(_("Signed in as @%1"), login))
+    else
+        self:showToast(_("Signed in to GitHub"))
+    end
+    self:openRepoPicker()
+end
+
+function GitHubSync:scheduleDeviceFlowPoll(auth, session)
+    local function poll()
+        self._auth_poll_cb = nil
+        if self._auth_cancelled or self._auth_session ~= session then
+            return
+        end
+        if session.expires_at and os.time() >= session.expires_at then
+            self._auth_session = nil
+            self:closeAuthDialogs()
+            self:showInfo(_("The GitHub sign-in code expired. Please try again."))
+            return
+        end
+
+        local res, err = auth:poll_device_token(session)
+        if self._auth_cancelled or self._auth_session ~= session then
+            return
+        end
+        if not res then
+            -- Transient network error: retry on next interval until expiry.
+            logger.warn("GitHub Sync: device flow poll error:", err)
+            self._auth_poll_cb = poll
+            UIManager:scheduleIn(session.interval or Auth.DEFAULT_POLL_INTERVAL, poll)
+            return
+        end
+
+        if res.status == "pending" or res.status == "slow_down" then
+            session.interval = res.interval or session.interval or Auth.DEFAULT_POLL_INTERVAL
+            self._auth_poll_cb = poll
+            UIManager:scheduleIn(session.interval, poll)
+            return
+        end
+
+        self._auth_session = nil
+        self:closeAuthDialogs()
+
+        if res.status == "authorized" then
+            safe_call(self.finishDeviceFlowSignIn, self, auth)
+            return
+        end
+
+        local msg = res.message or res.error or _("GitHub sign-in failed.")
+        self:showInfo(T(_("GitHub sign-in failed:\n%1"), tostring(msg)))
+    end
+
+    self._auth_poll_cb = poll
+    UIManager:scheduleIn(session.interval or Auth.DEFAULT_POLL_INTERVAL, poll)
+end
+
+function GitHubSync:onSignInWithGitHub()
+    local function start()
+        if self._auth_session then
+            self:cancelDeviceFlow(true)
+        end
+        local cfg = self:loadConfig()
+        local auth = self:makeAuth(cfg)
+        self:showToast(_("Requesting GitHub sign-in code…"))
+        local session, err = auth:start_device_flow()
+        if not session then
+            self:showInfo(T(_("Could not start GitHub sign-in:\n%1"), tostring(err)))
+            return
+        end
+        self._auth_cancelled = false
+        self._auth_session = session
+        self:showDeviceFlowDialog(session)
+        self:scheduleDeviceFlowPoll(auth, session)
+    end
+    local ok, err = pcall(function()
+        NetworkMgr:runWhenOnline(start)
+    end)
+    if not ok then
+        logger.err("GitHub Sync:", err)
+        start()
+    end
+end
+
+function GitHubSync:onSignOut(touchmenu_instance)
+    local cfg = self:loadConfig()
+    local auth = self:makeAuth(cfg)
+    if not auth:is_signed_in() then
+        self:showInfo(_("Not currently signed in via GitHub Device Flow."))
+        return
+    end
+    auth:clear()
+    self:saveOverride("owner", nil)
+    self:saveOverride("repo", nil)
+    self:saveOverride("branch", nil)
+    self:loadConfig()
+    if touchmenu_instance then
+        touchmenu_instance:updateItems()
+    end
+    self:showToast(_("Signed out of GitHub"))
+end
+
+function GitHubSync:applySelectedRepo(repo_item)
+    local cfg = self:loadConfig()
+    local auth = self:makeAuth(cfg)
+    local branch = repo_item.default_branch or "main"
+    if auth:is_signed_in() then
+        auth:save_repo(repo_item.owner, repo_item.name, branch)
+    end
+    -- Also persist as settings overrides when githubsync_config.lua has a different
+    -- owner/repo prefilled, so the user's explicit selection always takes effect.
+    local base_cfg = Config.load({
+        plugin_dir = self:pluginDir(),
+        settings_dir = DataStorage:getSettingsDir(),
+    })
+    if base_cfg and (base_cfg.owner ~= repo_item.owner
+        or base_cfg.repo ~= repo_item.name
+        or base_cfg.branch ~= branch) then
+        self:saveOverride("owner", repo_item.owner)
+        self:saveOverride("repo", repo_item.name)
+        self:saveOverride("branch", branch)
+    else
+        self:saveOverride("owner", nil)
+        self:saveOverride("repo", nil)
+        self:saveOverride("branch", nil)
+    end
+    self:loadConfig()
+    self:showInfo(T(
+        _("Selected repository:\n%1 (%2)"),
+        repo_item.full_name,
+        branch
+    ))
+end
+
+function GitHubSync:openRepoPicker()
+    local cfg = self:loadConfig()
+    if not cfg then
+        self:showInfo(_("Could not load configuration."))
+        return
+    end
+    local auth = cfg._auth_mode == "device_flow" and self:makeAuth(cfg) or nil
+    if (not cfg.token or cfg.token == "") and not (auth and auth:is_signed_in()) then
+        self:showInfo(_("Please sign in with GitHub first."))
+        return
+    end
+
+    self:showToast(_("Loading accessible repositories…"))
+    local api = GitHubAPI:new(cfg, nil, auth)
+    local repos, err = api:list_accessible_repos()
+    if not repos then
+        self:showInfo(T(_("Could not load repositories:\n%1"), tostring(err)))
+        return
+    end
+    if #repos == 0 then
+        self:showInfo(_(
+            "No repositories are accessible to GitHub Sync yet.\n\n"
+            .. "Grant the GitHub Sync app access to your reading repository in your GitHub settings, "
+            .. "then try Select repository again."
+        ))
+        return
+    end
+
+    local Menu = Compat.try_require("ui/widget/menu")
+    if Menu then
+        local picker
+        local items = {}
+        for i = 1, #repos do
+            local r = repos[i]
+            items[#items + 1] = {
+                text = r.full_name,
+                mandatory = r.private and _("private") or _("public"),
+                callback = function()
+                    UIManager:close(picker)
+                    self:applySelectedRepo(r)
+                end,
+            }
+        end
+        picker = Menu:new{
+            title = _("Select reading repository"),
+            item_table = items,
+            is_borderless = true,
+            is_popout = false,
+        }
+        UIManager:show(picker)
+        return
+    end
+
+    local ButtonDialog = Compat.try_require("ui/widget/buttondialog")
+    if ButtonDialog then
+        local dialog
+        local buttons = {}
+        for i = 1, #repos do
+            local r = repos[i]
+            buttons[#buttons + 1] = {
+                {
+                    text = r.full_name,
+                    callback = function()
+                        UIManager:close(dialog)
+                        self:applySelectedRepo(r)
+                    end,
+                },
+            }
+        end
+        buttons[#buttons + 1] = {
+            {
+                text = _("Cancel"),
+                callback = function()
+                    UIManager:close(dialog)
+                end,
+            },
+        }
+        dialog = ButtonDialog:new{
+            title = _("Select reading repository"),
+            buttons = buttons,
+        }
+        UIManager:show(dialog)
+    end
+end
+
+function GitHubSync:onSelectRepository()
+    local function start()
+        safe_call(self.openRepoPicker, self)
+    end
+    local ok, err = pcall(function()
+        NetworkMgr:runWhenOnline(start)
+    end)
+    if not ok then
+        logger.err("GitHub Sync:", err)
+        start()
+    end
+end
+
 function GitHubSync:addToMainMenu(menu_items)
     menu_items.githubsync = {
         text = _("GitHub Sync"),
@@ -555,6 +969,40 @@ function GitHubSync:addToMainMenu(menu_items)
                 text = _("Test connection"),
                 callback = function()
                     self:onTestConnection()
+                end,
+            },
+            {
+                text_func = function()
+                    local cfg = self:loadConfig()
+                    if cfg and cfg._auth_mode == "device_flow" and cfg._auth_login then
+                        return T(_("Sign in with GitHub (@%1)"), cfg._auth_login)
+                    end
+                    return _("Sign in with GitHub")
+                end,
+                callback = function()
+                    self:onSignInWithGitHub()
+                end,
+            },
+            {
+                text_func = function()
+                    local cfg = self:loadConfig()
+                    if cfg and cfg.owner ~= "" and cfg.repo ~= "" then
+                        return T(_("Select repository (%1/%2)"), cfg.owner, cfg.repo)
+                    end
+                    return _("Select repository")
+                end,
+                callback = function()
+                    self:onSelectRepository()
+                end,
+            },
+            {
+                text = _("Sign out"),
+                enabled_func = function()
+                    local auth = self:makeAuth(self.config)
+                    return auth:is_signed_in()
+                end,
+                callback = function(touchmenu_instance)
+                    self:onSignOut(touchmenu_instance)
                 end,
             },
             {

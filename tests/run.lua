@@ -19,6 +19,7 @@ local PLUGIN = ROOT .. "/githubsync.koplugin"
 package.path = PLUGIN .. "/?.lua;" .. TESTS_DIR .. "/?.lua;" .. package.path
 
 local Config = require("config")
+local Auth = require("auth")
 local Base64 = require("base64")
 local Hash = require("hash")
 local Parser = require("lua_parser")
@@ -899,6 +900,411 @@ local function test_updater_releases_channel_no_release_yet()
     if good then ok(name) end
 end
 
+-- ---------------------------------------------------------------------------
+-- GitHub App Device Flow, silent token refresh, config merge, & repo picker
+-- ---------------------------------------------------------------------------
+
+local function test_auth_device_flow_start_and_polling()
+    local name = "device flow start and polling states"
+    local tmp = tempdir()
+    local auth_path = Fs.join(tmp, Auth.FILENAME)
+    local fake_now = 1700000000
+    local poll_step = 0
+    local requests = {}
+
+    local function mock_http(opts)
+        requests[#requests + 1] = opts
+        if opts.url == Auth.DEVICE_CODE_URL then
+            return 200, Json.encode({
+                device_code = "dev-code-123",
+                user_code = "ABCD-1234",
+                verification_uri = "https://github.com/login/device",
+                expires_in = 900,
+                interval = 5,
+            })
+        end
+        if opts.url == Auth.ACCESS_TOKEN_URL then
+            poll_step = poll_step + 1
+            if poll_step == 1 then
+                return 200, Json.encode({ error = "authorization_pending" })
+            elseif poll_step == 2 then
+                return 200, Json.encode({ error = "slow_down", interval = 10 })
+            elseif poll_step == 3 then
+                return 200, Json.encode({ error = "slow_down" })
+            elseif poll_step == 4 then
+                return 200, Json.encode({
+                    access_token = "ghu_initial_access",
+                    token_type = "bearer",
+                    expires_in = 28800,
+                    refresh_token = "ghr_initial_refresh",
+                    refresh_token_expires_in = 15897600,
+                })
+            end
+        end
+        return 404, Json.encode({ message = "unexpected url" })
+    end
+
+    local auth = Auth:new({
+        auth_path = auth_path,
+        http_request = mock_http,
+        now = function() return fake_now end,
+    })
+
+    local good = true
+    good = assert_eq(name .. " default client_id", Auth.DEFAULT_GITHUB_APP_CLIENT_ID, "Iv23lihcW2z8JC3FKa8c") and good
+
+    local session, serr = auth:start_device_flow()
+    good = assert_true(name .. " start session", session, serr) and good
+    good = assert_eq(name .. " user_code", session.user_code, "ABCD-1234") and good
+    good = assert_eq(name .. " device_code", session.device_code, "dev-code-123") and good
+    good = assert_eq(name .. " interval", session.interval, 5) and good
+    good = assert_eq(name .. " expires_at", session.expires_at, fake_now + 900) and good
+    good = assert_contains(name .. " client_id in form", requests[1].body, "client_id=Iv23lihcW2z8JC3FKa8c") and good
+    good = assert_eq(name .. " Accept json", requests[1].headers["Accept"], "application/json") and good
+
+    local r1 = auth:poll_device_token(session)
+    good = assert_eq(name .. " pending status", r1.status, "pending") and good
+    good = assert_eq(name .. " pending interval", r1.interval, 5) and good
+
+    local r2 = auth:poll_device_token(session)
+    good = assert_eq(name .. " slow_down status", r2.status, "slow_down") and good
+    good = assert_eq(name .. " slow_down interval", r2.interval, 10) and good
+    good = assert_eq(name .. " session interval updated", session.interval, 10) and good
+
+    local r3 = auth:poll_device_token(session)
+    good = assert_eq(name .. " second slow_down +5s", r3.interval, 15) and good
+
+    local r4 = auth:poll_device_token(session)
+    good = assert_eq(name .. " authorized status", r4.status, "authorized") and good
+    good = assert_eq(name .. " access_token", r4.auth.access_token, "ghu_initial_access") and good
+    good = assert_eq(name .. " refresh_token", r4.auth.refresh_token, "ghr_initial_refresh") and good
+    good = assert_eq(name .. " expires_at", r4.auth.expires_at, fake_now + 28800) and good
+    good = assert_eq(name .. " refresh_expires_at", r4.auth.refresh_token_expires_at, fake_now + 15897600) and good
+    good = assert_true(name .. " auth file persisted", Fs.is_file(auth_path)) and good
+
+    local loaded = auth:load()
+    good = assert_eq(name .. " reloaded token", loaded.access_token, "ghu_initial_access") and good
+    good = assert_eq(name .. " reloaded client_id", loaded.client_id, "Iv23lihcW2z8JC3FKa8c") and good
+
+    -- Terminal error states: expired_token, access_denied, device_flow_disabled
+    local error_cases = {
+        { code = "expired_token", status = "expired" },
+        { code = "access_denied", status = "denied" },
+        { code = "device_flow_disabled", status = "error" },
+    }
+    for i = 1, #error_cases do
+        local ec = error_cases[i]
+        local err_auth = Auth:new({
+            auth_path = auth_path,
+            http_request = function()
+                return 200, Json.encode({ error = ec.code })
+            end,
+        })
+        local res = err_auth:poll_device_token("dev-code-123")
+        good = assert_eq(name .. " " .. ec.code .. " status", res.status, ec.status) and good
+        good = assert_eq(name .. " " .. ec.code .. " error", res.error, ec.code) and good
+    end
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+local function test_auth_silent_refresh_proactive_and_reactive()
+    local name = "silent token refresh proactively before expiry and reactively on 401"
+    local tmp = tempdir()
+    local auth_path = Fs.join(tmp, Auth.FILENAME)
+    local fake_now = 1700000000
+    local refresh_calls = 0
+    local api_calls = 0
+    local last_auth_header = nil
+    local force_first_401 = false
+
+    local function mock_http(opts)
+        if opts.url == Auth.ACCESS_TOKEN_URL then
+            refresh_calls = refresh_calls + 1
+            if not opts.body:find("grant_type=refresh_token", 1, true) then
+                return 400, Json.encode({ error = "unsupported_grant_type" })
+            end
+            return 200, Json.encode({
+                access_token = "ghu_rotated_" .. refresh_calls,
+                refresh_token = "ghr_rotated_" .. refresh_calls,
+                expires_in = 28800,
+                refresh_token_expires_in = 15897600,
+                token_type = "bearer",
+            })
+        end
+        api_calls = api_calls + 1
+        last_auth_header = opts.headers and opts.headers["Authorization"]
+        if force_first_401 and api_calls == 2 then
+            return 401, Json.encode({ message = "Bad credentials" })
+        end
+        return 200, Json.encode({
+            full_name = "niklas/reading",
+            private = true,
+            default_branch = "main",
+        })
+    end
+
+    local auth = Auth:new({
+        auth_path = auth_path,
+        http_request = mock_http,
+        now = function() return fake_now end,
+    })
+
+    -- Token expires in 200s (< 300s leeway) -> should refresh proactively before API call.
+    auth:save({
+        access_token = "ghu_expiring",
+        refresh_token = "ghr_seed",
+        expires_at = fake_now + 200,
+        refresh_token_expires_at = fake_now + 100000,
+        client_id = "Iv23lihcW2z8JC3FKa8c",
+    })
+
+    local cfg = Config.normalize({
+        owner = "niklas",
+        repo = "reading",
+        token = "ghu_expiring",
+    })
+    local api = GitHubAPI:new(cfg, mock_http, auth)
+
+    local good = true
+    local info, err = api:test_connection()
+    good = assert_true(name .. " proactive call succeeded", info, err) and good
+    good = assert_eq(name .. " proactive refresh count", refresh_calls, 1) and good
+    good = assert_eq(name .. " proactive header used rotated token", last_auth_header, "Bearer ghu_rotated_1") and good
+    local persisted1 = auth:load()
+    good = assert_eq(name .. " rotated access_token persisted", persisted1.access_token, "ghu_rotated_1") and good
+    good = assert_eq(name .. " rotated refresh_token persisted", persisted1.refresh_token, "ghr_rotated_1") and good
+
+    -- Now token is fresh (expires in 28800s), but GitHub returns 401 -> reactive retry once.
+    force_first_401 = true
+    local info2, err2 = api:test_connection()
+    good = assert_true(name .. " reactive 401 retry succeeded", info2, err2) and good
+    good = assert_eq(name .. " reactive refresh count", refresh_calls, 2) and good
+    good = assert_eq(name .. " reactive header used second rotated token", last_auth_header, "Bearer ghu_rotated_2") and good
+    local persisted2 = auth:load()
+    good = assert_eq(name .. " second rotated access_token persisted", persisted2.access_token, "ghu_rotated_2") and good
+    good = assert_eq(name .. " second rotated refresh_token persisted", persisted2.refresh_token, "ghr_rotated_2") and good
+
+    -- If retry ALSO returns 401, do not loop infinitely.
+    local always_401_calls = 0
+    local api_401 = GitHubAPI:new(cfg, function(opts)
+        if opts.url == Auth.ACCESS_TOKEN_URL then
+            return mock_http(opts)
+        end
+        always_401_calls = always_401_calls + 1
+        return 401, Json.encode({ message = "Revoked" })
+    end, auth)
+    local res_401, err_401 = api_401:test_connection()
+    good = assert_eq(name .. " persistent 401 fails cleanly", res_401, nil) and good
+    good = assert_contains(name .. " persistent 401 error", err_401, "401") and good
+    good = assert_eq(name .. " persistent 401 retried once only", always_401_calls, 2) and good
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+local function test_config_prefilled_plus_device_flow_and_pat_precedence()
+    local name = "config merges prefilled owner/repo/prefs with device flow token and keeps PAT precedence"
+    local settings = tempdir()
+    local plugin = tempdir()
+
+    -- 1. Prefilled githubsync_config.lua (no token) + githubsync_auth.json (OAuth token)
+    write(Fs.join(settings, "githubsync_config.lua"), [[
+return {
+    owner = "niklas",
+    repo = "kindle-reading",
+    branch = "books",
+    epubs_path = "my-epubs",
+    archive_path = "my-archive",
+    archive_on_read = true,
+    archive_percent_threshold = 0.9,
+    min_sync_interval_sec = 900,
+    update_channel = "main",
+}
+]])
+    write(Fs.join(plugin, Auth.FILENAME), Json.encode({
+        access_token = "ghu_device_token",
+        refresh_token = "ghr_device_refresh",
+        expires_at = os.time() + 3600,
+        client_id = "Iv23lihcW2z8JC3FKa8c",
+        login = "niklas",
+        owner = "other-owner",
+        repo = "other-repo",
+        branch = "main",
+    }))
+
+    local cfg, err = Config.load({
+        settings_dir = settings,
+        plugin_dir = plugin,
+        platform = "kindle",
+    })
+    if not cfg then
+        fail(name, err)
+        Fs.remove_tree(settings)
+        Fs.remove_tree(plugin)
+        return
+    end
+
+    local good = true
+    good = assert_true(name .. " prefilled + auth is configured", Config.is_configured(cfg)) and good
+    good = assert_eq(name .. " auth mode device_flow", cfg._auth_mode, "device_flow") and good
+    good = assert_eq(name .. " token from auth.json", cfg.token, "ghu_device_token") and good
+    good = assert_eq(name .. " login from auth.json", cfg._auth_login, "niklas") and good
+    good = assert_eq(name .. " prefilled owner preserved", cfg.owner, "niklas") and good
+    good = assert_eq(name .. " prefilled repo preserved", cfg.repo, "kindle-reading") and good
+    good = assert_eq(name .. " prefilled branch preserved", cfg.branch, "books") and good
+    good = assert_eq(name .. " prefilled epubs_path preserved", cfg.epubs_path, "my-epubs") and good
+    good = assert_eq(name .. " prefilled archive_path preserved", cfg.archive_path, "my-archive") and good
+    good = assert_eq(name .. " prefilled threshold preserved", cfg.archive_percent_threshold, 0.9) and good
+    good = assert_eq(name .. " prefilled interval preserved", cfg.min_sync_interval_sec, 900) and good
+    good = assert_eq(name .. " prefilled channel preserved", cfg.update_channel, "main") and good
+
+    -- 2. Manual PAT in githubsync_config.lua takes full precedence over githubsync_auth.json
+    write(Fs.join(settings, "githubsync_config.lua"), [[
+return {
+    owner = "pat-owner",
+    repo = "pat-repo",
+    token = "github_pat_real_manual_token",
+}
+]])
+    local pat_cfg = Config.load({
+        settings_dir = settings,
+        plugin_dir = plugin,
+        platform = "kindle",
+    })
+    good = assert_eq(name .. " PAT mode", pat_cfg._auth_mode, "pat") and good
+    good = assert_eq(name .. " PAT token wins", pat_cfg.token, "github_pat_real_manual_token") and good
+    good = assert_eq(name .. " PAT owner wins", pat_cfg.owner, "pat-owner") and good
+
+    -- 3. Zero githubsync_config.lua + githubsync_auth.json alone works end-to-end
+    Fs.remove(Fs.join(settings, "githubsync_config.lua"))
+    local zero_cfg = Config.load({
+        settings_dir = settings,
+        plugin_dir = plugin,
+        platform = "kobo",
+    })
+    good = assert_true(name .. " zero-USB auth configured", Config.is_configured(zero_cfg)) and good
+    good = assert_eq(name .. " zero-USB owner", zero_cfg.owner, "other-owner") and good
+    good = assert_eq(name .. " zero-USB repo", zero_cfg.repo, "other-repo") and good
+    good = assert_eq(name .. " zero-USB token", zero_cfg.token, "ghu_device_token") and good
+
+    Fs.remove_tree(settings)
+    Fs.remove_tree(plugin)
+    if good then ok(name) end
+end
+
+local function test_updater_preserves_auth_json()
+    local name = "updater preserves githubsync_auth.json during self-update"
+    local tmp = tempdir()
+    local sha = "1234567890abcdef1234567890abcdef12345678"
+    local mock = MockGitHub:new({
+        owner = "nhoelterhoff",
+        repo = "githubsync.koplugin",
+        branch = "main",
+        commit_sha = sha,
+    })
+    populate_remote_plugin(mock, 7)
+    -- Even if a remote githubsync_auth.json existed in the repo, it must never overwrite the local one.
+    mock:put_local("githubsync.koplugin/githubsync_auth.json", '{"access_token":"OVERWRITTEN"}\n')
+
+    local updater, plugin_dir = setup_updater_env(tmp, mock)
+    local auth_path = Fs.join(plugin_dir, Auth.FILENAME)
+    write(auth_path, Json.encode({ access_token = "keep-my-oauth-token", refresh_token = "keep-my-refresh" }))
+
+    local res = updater:check_and_update({ force = true })
+    local good = true
+    good = assert_true(name .. " update ok", res.ok, res.error) and good
+    good = assert_eq(name .. " updated", res.updated, true) and good
+    good = assert_contains(name .. " auth json preserved", Fs.read(auth_path), "keep-my-oauth-token") and good
+    good = assert_contains(name .. " refresh preserved", Fs.read(auth_path), "keep-my-refresh") and good
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+local function test_repo_listing_and_selection()
+    local name = "repo listing via installations with user/repos fallback and selection persistence"
+    local tmp = tempdir()
+    local auth_path = Fs.join(tmp, Auth.FILENAME)
+
+    local mode = "installations"
+    local function mock_http(opts)
+        if opts.url:find("/user/installations?", 1, true) then
+            if mode == "fallback" then
+                return 403, Json.encode({ message = "Resource not accessible by personal access token" })
+            end
+            return 200, Json.encode({
+                installations = {
+                    { id = 42 },
+                },
+            })
+        end
+        if opts.url:find("/user/installations/42/repositories", 1, true) then
+            return 200, Json.encode({
+                repositories = {
+                    {
+                        full_name = "niklas/zeta-books",
+                        name = "zeta-books",
+                        owner = { login = "niklas" },
+                        default_branch = "main",
+                        private = true,
+                    },
+                    {
+                        full_name = "niklas/alpha-reading",
+                        name = "alpha-reading",
+                        owner = { login = "niklas" },
+                        default_branch = "books",
+                        private = false,
+                    },
+                },
+            })
+        end
+        if opts.url:find("/user/repos?", 1, true) then
+            return 200, Json.encode({
+                {
+                    full_name = "niklas/fallback-library",
+                    name = "fallback-library",
+                    owner = { login = "niklas" },
+                    default_branch = "main",
+                    private = true,
+                },
+            })
+        end
+        return 404, Json.encode({ message = "not found" })
+    end
+
+    local api = GitHubAPI:new(Config.normalize({ token = "ghu_test" }), mock_http)
+    local good = true
+
+    local repos, err = api:list_accessible_repos()
+    good = assert_true(name .. " installations list ok", repos, err) and good
+    good = assert_eq(name .. " installations count", #repos, 2) and good
+    good = assert_eq(name .. " sorted first", repos[1].full_name, "niklas/alpha-reading") and good
+    good = assert_eq(name .. " sorted first branch", repos[1].default_branch, "books") and good
+    good = assert_eq(name .. " sorted second", repos[2].full_name, "niklas/zeta-books") and good
+    good = assert_eq(name .. " sorted second private", repos[2].private, true) and good
+
+    -- Persist selection into githubsync_auth.json while preserving tokens
+    local auth = Auth:new({ auth_path = auth_path })
+    auth:save({ access_token = "ghu_keep", refresh_token = "ghr_keep" })
+    local saved = auth:save_repo(repos[1].owner, repos[1].name, repos[1].default_branch)
+    good = assert_eq(name .. " saved owner", saved.owner, "niklas") and good
+    good = assert_eq(name .. " saved repo", saved.repo, "alpha-reading") and good
+    good = assert_eq(name .. " saved branch", saved.branch, "books") and good
+    good = assert_eq(name .. " token preserved on save_repo", saved.access_token, "ghu_keep") and good
+
+    -- Fallback to /user/repos when /user/installations fails
+    mode = "fallback"
+    local fb_repos, fb_err = api:list_accessible_repos()
+    good = assert_true(name .. " fallback list ok", fb_repos, fb_err) and good
+    good = assert_eq(name .. " fallback count", #fb_repos, 1) and good
+    good = assert_eq(name .. " fallback repo", fb_repos[1].full_name, "niklas/fallback-library") and good
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
 -- Run
 test_config_defaults_and_override()
 test_config_plugin_fallback()
@@ -921,6 +1327,11 @@ test_updater_aborts_on_http_failure()
 test_updater_auto_update_disabled()
 test_updater_releases_channel()
 test_updater_releases_channel_no_release_yet()
+test_auth_device_flow_start_and_polling()
+test_auth_silent_refresh_proactive_and_reactive()
+test_config_prefilled_plus_device_flow_and_pat_precedence()
+test_updater_preserves_auth_json()
+test_repo_listing_and_selection()
 
 io.stdout:write(string.format("\n%d passed, %d failed\n", passed, failed))
 if failed > 0 then

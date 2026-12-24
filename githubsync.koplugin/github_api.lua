@@ -108,10 +108,13 @@ local function default_http_request(opts)
     return tonumber(code) or code, body, headers, status
 end
 
-function GitHubAPI:new(config, http_request)
+GitHubAPI.default_http_request = default_http_request
+
+function GitHubAPI:new(config, http_request, auth)
     local obj = {
         config = config,
         http_request = http_request or default_http_request,
+        auth = auth,
         json = Compat.json(),
     }
     return setmetatable(obj, self)
@@ -144,11 +147,71 @@ function GitHubAPI:repo_url(suffix)
     )
 end
 
+local function copy_request_opts(opts, token)
+    local copy = {}
+    for k, v in pairs(opts) do
+        copy[k] = v
+    end
+    local headers = {}
+    if opts.headers then
+        for k, v in pairs(opts.headers) do
+            headers[k] = v
+        end
+    end
+    if token and token ~= "" then
+        headers["Authorization"] = "Bearer " .. token
+    end
+    copy.headers = headers
+    return copy
+end
+
 function GitHubAPI:request(opts)
-    local code, body, headers, status = self.http_request(opts)
+    local req_opts = opts
+    if self.auth and not opts._skip_auth_refresh then
+        if self.auth:needs_refresh() then
+            local token = self.auth:get_valid_token()
+            if token and token ~= "" then
+                if self.config then
+                    self.config.token = token
+                end
+                req_opts = copy_request_opts(opts, token)
+            end
+        elseif self.config and (not self.config.token or self.config.token == "") then
+            local token = self.auth:get_valid_token()
+            if token and token ~= "" then
+                self.config.token = token
+                req_opts = copy_request_opts(opts, token)
+            end
+        end
+    end
+
+    local code, body, headers, status = self.http_request(req_opts)
     if not code then
         return nil, body or status or "request failed"
     end
+
+    if code == 401 and self.auth and not opts._retried_401 and not opts._skip_auth_refresh then
+        local state = self.auth:load()
+        if state and type(state.refresh_token) == "string" and state.refresh_token ~= "" then
+            local refreshed = self.auth:get_valid_token({ force_refresh = true })
+            if refreshed and refreshed ~= "" then
+                if self.config then
+                    self.config.token = refreshed
+                end
+                if req_opts.dest_path then
+                    Fs.remove(req_opts.dest_path)
+                end
+                local retry_opts = copy_request_opts(req_opts, refreshed)
+                retry_opts._retried_401 = true
+                local rcode, rbody, rheaders, rstatus = self.http_request(retry_opts)
+                if not rcode then
+                    return nil, rbody or rstatus or "request failed"
+                end
+                return rcode, rbody, rheaders, rstatus
+            end
+        end
+    end
+
     return code, body, headers, status
 end
 
@@ -580,6 +643,161 @@ function GitHubAPI:delete_file(remote_path, message, sha)
         return nil, self:error_message(code, resp)
     end
     return true
+end
+
+function GitHubAPI:get_authenticated_user()
+    local code, body = self:request({
+        url = GitHubAPI.API_ROOT .. "/user",
+        method = "GET",
+        headers = self:headers(),
+    })
+    if not code then
+        return nil, body
+    end
+    if code ~= 200 then
+        return nil, self:error_message(code, body)
+    end
+    local data, err = self:decode_json(body)
+    if not data then
+        return nil, err
+    end
+    return {
+        login = data.login,
+        name = data.name,
+        id = data.id,
+    }
+end
+
+local function normalize_repo(item)
+    if type(item) ~= "table" or type(item.name) ~= "string" then
+        return nil
+    end
+    local owner = type(item.owner) == "table" and item.owner.login or nil
+    if type(owner) ~= "string" or owner == "" then
+        if type(item.full_name) == "string" then
+            owner = item.full_name:match("^([^/]+)/")
+        end
+    end
+    if not owner or owner == "" then
+        return nil
+    end
+    local full_name = item.full_name or (owner .. "/" .. item.name)
+    return {
+        full_name = full_name,
+        owner = owner,
+        name = item.name,
+        default_branch = (type(item.default_branch) == "string" and item.default_branch ~= "")
+            and item.default_branch
+            or "main",
+        private = item.private and true or false,
+    }
+end
+
+function GitHubAPI:list_installation_repos()
+    local code, body = self:request({
+        url = GitHubAPI.API_ROOT .. "/user/installations?per_page=100",
+        method = "GET",
+        headers = self:headers(),
+    })
+    if not code then
+        return nil, body
+    end
+    if code ~= 200 then
+        return nil, self:error_message(code, body)
+    end
+    local data, err = self:decode_json(body)
+    if not data then
+        return nil, err
+    end
+    local installations = type(data.installations) == "table" and data.installations or {}
+    local repos = {}
+    local seen = {}
+    for i = 1, #installations do
+        local inst = installations[i]
+        if type(inst) == "table" and inst.id then
+            local rurl = string.format(
+                "%s/user/installations/%s/repositories?per_page=100",
+                GitHubAPI.API_ROOT,
+                url_encode(tostring(inst.id))
+            )
+            local rcode, rbody = self:request({
+                url = rurl,
+                method = "GET",
+                headers = self:headers(),
+            })
+            if not rcode then
+                return nil, rbody
+            end
+            if rcode ~= 200 then
+                return nil, self:error_message(rcode, rbody)
+            end
+            local rdata, rerr = self:decode_json(rbody)
+            if not rdata then
+                return nil, rerr
+            end
+            local items = type(rdata.repositories) == "table" and rdata.repositories or {}
+            for j = 1, #items do
+                local normalized = normalize_repo(items[j])
+                if normalized and not seen[normalized.full_name] then
+                    seen[normalized.full_name] = true
+                    repos[#repos + 1] = normalized
+                end
+            end
+        end
+    end
+    table.sort(repos, function(a, b)
+        return a.full_name:lower() < b.full_name:lower()
+    end)
+    return repos
+end
+
+function GitHubAPI:list_user_repos()
+    local code, body = self:request({
+        url = GitHubAPI.API_ROOT .. "/user/repos?per_page=100&sort=updated",
+        method = "GET",
+        headers = self:headers(),
+    })
+    if not code then
+        return nil, body
+    end
+    if code ~= 200 then
+        return nil, self:error_message(code, body)
+    end
+    local data, err = self:decode_json(body)
+    if not data then
+        return nil, err
+    end
+    if type(data) ~= "table" then
+        return {}
+    end
+    local repos = {}
+    local seen = {}
+    for i = 1, #data do
+        local normalized = normalize_repo(data[i])
+        if normalized and not seen[normalized.full_name] then
+            seen[normalized.full_name] = true
+            repos[#repos + 1] = normalized
+        end
+    end
+    table.sort(repos, function(a, b)
+        return a.full_name:lower() < b.full_name:lower()
+    end)
+    return repos
+end
+
+function GitHubAPI:list_accessible_repos()
+    local inst_repos, inst_err = self:list_installation_repos()
+    if inst_repos and #inst_repos > 0 then
+        return inst_repos
+    end
+    local user_repos, user_err = self:list_user_repos()
+    if user_repos then
+        return user_repos
+    end
+    if inst_repos then
+        return inst_repos
+    end
+    return nil, user_err or inst_err
 end
 
 return GitHubAPI
