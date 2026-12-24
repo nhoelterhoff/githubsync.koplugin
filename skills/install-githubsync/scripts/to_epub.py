@@ -39,12 +39,13 @@ except ImportError:
     _MISSING_DEPS.append("requests")
 
 try:
-    from bs4 import BeautifulSoup, Comment, NavigableString, Tag
+    from bs4 import BeautifulSoup, Comment, NavigableString, Tag, UnicodeDammit
 except ImportError:
     BeautifulSoup = None  # type: ignore[assignment]
     Comment = None  # type: ignore[assignment]
     NavigableString = None  # type: ignore[assignment]
     Tag = None  # type: ignore[assignment]
+    UnicodeDammit = None  # type: ignore[assignment]
     _MISSING_DEPS.append("beautifulsoup4")
 
 DEFAULT_STATE_FILE = Path("sent.json")
@@ -854,6 +855,12 @@ def extract_article_from_html(raw_html: str, url: str = "") -> dict[str, Any]:
     }
 
 
+def decode_html_bytes(raw: bytes, header_charset: str | None = None) -> str:
+    """Decode HTML using the HTTP charset, then UTF-8, then the page's own declaration."""
+    decoded = UnicodeDammit(raw, [header_charset or "utf-8"], is_html=True).unicode_markup
+    return decoded if decoded is not None else raw.decode("utf-8", errors="replace")
+
+
 def fetch_url_article(
     url: str,
     timeout: int = 25,
@@ -883,8 +890,9 @@ def fetch_url_article(
                     return None, f"Response exceeded {max_bytes} bytes"
                 chunks.append(chunk)
             raw_bytes = b"".join(chunks)
-            encoding = resp.encoding or resp.apparent_encoding or "utf-8"
-            raw_text = raw_bytes.decode(encoding, errors="replace")
+            # requests assumes ISO-8859-1 for text/* without a charset, which garbles UTF-8 pages.
+            header_charset = resp.encoding if "charset=" in ctype else None
+            raw_text = decode_html_bytes(raw_bytes, header_charset)
             final_url = resp.url or url
     except requests.Timeout:
         return None, f"Request timed out after {timeout}s"

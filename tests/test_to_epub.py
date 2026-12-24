@@ -228,6 +228,36 @@ print("hello <world> & friends")
         self.assertEqual(len(result["errors"]), 2)
 
 
+class FetchDecodingTests(unittest.TestCase):
+    def _fetch_title(self, raw: bytes, content_type: str | None) -> str:
+        resp = to_epub.requests.Response()
+        resp.status_code = 200
+        resp.url = "https://example.com/article"
+        resp.raw = io.BytesIO(raw)
+        if content_type:
+            resp.headers["Content-Type"] = content_type
+        resp.encoding = to_epub.requests.utils.get_encoding_from_headers(resp.headers)
+        with mock.patch.object(to_epub.requests, "get", return_value=resp):
+            article, err = to_epub.fetch_url_article(resp.url)
+        self.assertIsNone(err)
+        assert article is not None
+        return article["title"]
+
+    def test_charset_handling(self) -> None:
+        page = "<html><head>{}<title>Größe</title></head><body><p>Übung</p></body></html>"
+        plain = page.format("")
+        declared = page.format('<meta charset="iso-8859-1">')
+        cases = [
+            ("utf-8 without header charset", plain.encode("utf-8"), "text/html"),
+            ("utf-8 without content type", plain.encode("utf-8"), None),
+            ("latin-1 from header", plain.encode("latin-1"), "text/html; charset=ISO-8859-1"),
+            ("latin-1 from meta tag", declared.encode("latin-1"), "text/html"),
+        ]
+        for name, raw, content_type in cases:
+            with self.subTest(name):
+                self.assertEqual(self._fetch_title(raw, content_type), "Größe")
+
+
 class PipelineDeduplicationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
