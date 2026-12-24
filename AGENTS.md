@@ -26,8 +26,8 @@ done
 
 ### Key constraints
 
-- **Never commit `githubsync_config.lua` or real tokens.** Keep `githubsync_config.lua` gitignored and excluded from `scripts/package.sh` and self-updater swaps.
+- **Never commit `githubsync_config.lua`, `githubsync_auth.json`, or real tokens.** Keep both files gitignored and excluded from `scripts/package.sh` and self-updater swaps.
 - **Preserve archive-on-read safety ordering.** When archiving a finished book, always back up highlights/metadata and upload to `archive/` *before* deleting from `epubs/`, and only remove the local EPUB/sidecar *after* the remote delete succeeds.
 - **Preserve mirror-delete safety.** Never delete local books on API errors, and always back up local highlights/metadata before removing a local copy.
-- **Preserve self-updater safety.** Always stage downloaded files, validate every `.lua` file with `loadfile()` before swapping, and never overwrite or delete `githubsync_config.lua`.
+- **Preserve self-updater safety.** Always stage downloaded files, validate every `.lua` file with `loadfile()` before swapping, and never overwrite or delete `githubsync_config.lua` or `githubsync_auth.json`.
 - **Keep LuaJIT / Lua 5.1 compatibility.** KOReader runs LuaJIT; avoid Lua 5.4-only syntax in `githubsync.koplugin/*.lua`.

@@ -2,9 +2,9 @@
 Self-updater for githubsync.koplugin.
 
 Checks a GitHub repository/branch for new commits, downloads all files under
-githubsync.koplugin/ except githubsync_config.lua into a staging directory,
-validates every .lua file with loadfile() before swapping them into place,
-and records the installed commit SHA in plugin state.
+githubsync.koplugin/ except githubsync_config.lua and githubsync_auth.json into
+a staging directory, validates every .lua file with loadfile() before swapping
+them into place, and records the installed commit SHA in plugin state.
 ]]
 
 local Compat = require("compat")
@@ -19,6 +19,7 @@ Updater.PLUGIN_PREFIX = "githubsync.koplugin"
 Updater.STAGE_DIRNAME = ".githubsync_update_stage"
 Updater.PROTECTED_FILES = {
     ["githubsync_config.lua"] = true,
+    ["githubsync_auth.json"] = true,
 }
 
 local logger = Compat.logger()

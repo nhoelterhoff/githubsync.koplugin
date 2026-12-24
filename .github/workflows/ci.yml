@@ -72,9 +72,14 @@ jobs:
           LISTING=$(unzip -Z1 dist/githubsync.koplugin.zip)
           echo "$LISTING" | grep -qx "githubsync.koplugin/_meta.lua"
           echo "$LISTING" | grep -qx "githubsync.koplugin/main.lua"
+          echo "$LISTING" | grep -qx "githubsync.koplugin/auth.lua"
           echo "$LISTING" | grep -qx "githubsync.koplugin/updater.lua"
           if echo "$LISTING" | grep -q "githubsync_config.lua"; then
             echo "ERROR: githubsync_config.lua must not be packaged" >&2
+            exit 1
+          fi
+          if echo "$LISTING" | grep -q "githubsync_auth.json"; then
+            echo "ERROR: githubsync_auth.json must not be packaged" >&2
             exit 1
           fi
           if echo "$LISTING" | grep -q "^skills/\|/skills/"; then

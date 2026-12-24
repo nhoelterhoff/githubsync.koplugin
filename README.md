@@ -16,7 +16,8 @@ It is meant to be reused. Point it at your own private or public repo, drop book
 - Uploads `statistics.sqlite3` when reading stats change.
 - Archives finished books from `epubs/` to `archive/` instead of deleting them.
 - Optionally mirrors remote removals: if a book disappears from `epubs/`, the local copy is removed only after its highlights are backed up.
-- Automatically updates the plugin from GitHub on sync, validating every `.lua` file with `loadfile()` before swapping files and never touching `githubsync_config.lua`.
+- Signs in directly on the e-reader with **GitHub App Device Flow** (scannable QR code, automatic silent token refresh, and an in-KOReader repository picker) — or optionally uses a manual fine-grained PAT in `githubsync_config.lua`.
+- Automatically updates the plugin from GitHub on sync, validating every `.lua` file with `loadfile()` before swapping files and never touching `githubsync_config.lua` or `githubsync_auth.json`.
 
 Unread and in-progress books stay on the device for as long as they remain in `epubs/` on GitHub.
 
@@ -26,15 +27,13 @@ Paste this repository URL into Cursor, Claude Code, Codex, or Grok Bot with:
 
 > Install and configure `https://github.com/nhoelterhoff/githubsync.koplugin` on my e-reader following `skills/install-githubsync/SKILL.md`.
 
-Agents automatically pick up [AGENTS.md](AGENTS.md) and [skills/install-githubsync/SKILL.md](skills/install-githubsync/SKILL.md) to guide you through creating the private reading repo, scoping a fine-grained PAT, downloading the latest release, and writing `githubsync_config.lua`.
+Agents automatically pick up [AGENTS.md](AGENTS.md) and [skills/install-githubsync/SKILL.md](skills/install-githubsync/SKILL.md) to guide you through creating/scaffolding the private reading repo, optionally importing existing books, downloading the latest release, optionally prefilling `githubsync_config.lua` preferences (without needing a PAT), and signing in on the device with **Sign in with GitHub**.
 
-## 3-step setup
+## Quickstart (zero-USB config via Sign in with GitHub)
 
-1. **Create a repository and token**
-   - Create a GitHub repository, private if the books should stay private.
-   - Create a [fine-grained personal access token](https://github.com/settings/personal-access-tokens) limited to that repository.
-   - Grant **Contents: Read and write**.
-   - Create these folders in the repo, or let the plugin create files as it syncs:
+1. **Create a private reading repository on GitHub**
+   - Create a GitHub repository (private if your books should stay private).
+   - Add an `epubs/` folder with at least one `.epub` (the plugin creates `archive/`, `highlights/`, `metadata/`, and `stats/` automatically on first write):
 
      ```
      epubs/         books you want on the reader
@@ -44,15 +43,20 @@ Agents automatically pick up [AGENTS.md](AGENTS.md) and [skills/install-githubsy
      stats/         statistics.sqlite3
      ```
 
-2. **Edit the config on a computer**
-   - Copy `config.example.lua` to `githubsync_config.lua`.
-   - Fill in `owner`, `repo`, and `token`.
-   - Do not type the token on the e-reader keyboard.
-
-3. **Install the plugin and config on the device**
+2. **Install the plugin on your e-reader**
    - Download `githubsync.koplugin.zip` from the [latest GitHub Release](https://github.com/nhoelterhoff/githubsync.koplugin/releases/latest) and extract `githubsync.koplugin/` into KOReader's `plugins` folder.
-   - Copy `githubsync_config.lua` into KOReader's `settings` folder (preferred) or into the plugin folder.
-   - Restart KOReader. Open **Tools → GitHub Sync**.
+   - Restart KOReader.
+
+3. **Sign in and pick your repository on the e-reader**
+   - Open **Tools → GitHub Sync → Sign in with GitHub**.
+   - Scan the QR code (or open `github.com/login/device` on your phone/computer), enter the shown code, and grant the GitHub App access to your reading repository.
+   - Once authorized, pick your reading repository directly in KOReader (unless you already prefilled `owner`/`repo` in `githubsync_config.lua`).
+   - Tokens refresh silently in the background (`githubsync_auth.json`) — no PAT or USB config editing required.
+
+### Alternative: manual PAT or prefilled `githubsync_config.lua`
+
+- **Prefilled preferences + Device Flow:** Copy `config.example.lua` to `settings/githubsync_config.lua`, set `owner`, `repo`, `branch`, and any preferences (`min_sync_interval_sec`, `archive_on_read`, `download_dir`, etc.), and leave `token` empty/omitted. Then run **Sign in with GitHub** on the e-reader — it supplies the OAuth token automatically and uses your prefilled repository without prompting you to pick it again.
+- **Manual fine-grained PAT:** Create a [fine-grained personal access token](https://github.com/settings/personal-access-tokens) scoped to your reading repository with **Contents: Read and write**, set `token = "github_pat_..."` in `githubsync_config.lua`, and copy it to KOReader's `settings` folder (preferred) or plugin folder. A manual PAT always takes precedence over Device Flow auth.
 
 ## Install paths
 
@@ -102,9 +106,12 @@ To keep a finished book on the reader, set `archive_on_read = false` or turn off
 
 - **Sync now** — manual sync with a short summary
 - **Test connection** — checks the token and repository
+- **Sign in with GitHub** — starts GitHub App Device Flow (shows code + scannable QR code, polls in the background, and opens the repository picker if no repo is configured yet)
+- **Select repository** — switch your synced GitHub repository right on the e-reader
+- **Sign out** — clears `githubsync_auth.json` when signed in via Device Flow
 - **Settings** — auto-sync, auto-update plugin, archive finished books, mirror-delete, highlight backup, stats backup, download folder, reload config
 - **Check for plugin update** — manually checks GitHub for a newer plugin version and prompts to restart KOReader after updating
-- **Last sync status** — timestamp, result, installed plugin commit, and last error
+- **Last sync status** — timestamp, result, repository, auth mode, installed plugin commit, and last error
 
 Automatic sync runs on Wi-Fi connect, resume, and book close, at most once per `min_sync_interval_sec` (default 1800). If the device is offline, automatic sync skips quietly and waits for Wi-Fi. It does not open the "Connecting to Wi-Fi" dialog.
 
@@ -114,8 +121,9 @@ Automatic sync runs on Wi-Fi connect, resume, and book close, at most once per `
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `owner` / `repo` / `branch` | | GitHub repository (`branch` defaults to `main`) |
-| `token` | | Fine-grained PAT with Contents read/write |
+| `owner` / `repo` / `branch` | | GitHub repository (`branch` defaults to `main`; optional when using **Select repository**) |
+| `token` | `""` | Optional fine-grained PAT with Contents read/write (takes precedence over Device Flow) |
+| `github_app_client_id` | built-in app | Optional GitHub App Client ID override for self-hosted apps |
 | `epubs_path` | `epubs` | Active library on GitHub |
 | `archive_path` | `archive` | Destination for finished books |
 | `highlights_path` | `highlights` | Markdown highlight exports |
@@ -143,11 +151,11 @@ When `auto_update = true` (the default), the plugin checks `plugin_repo` during 
 
 1. Resolves the target release tag or branch commit SHA (works unauthenticated for public repos, or uses your token if configured).
 2. Compares it with `plugin_commit_sha` in `githubsync_state.json`. If unchanged, it returns immediately.
-3. Downloads all files under `githubsync.koplugin/` at that commit into a temporary staging directory, skipping `githubsync_config.lua`.
+3. Downloads all files under `githubsync.koplugin/` at that commit into a temporary staging directory, skipping `githubsync_config.lua` and `githubsync_auth.json`.
 4. Validates every `.lua` file with `loadfile()` so a syntax error can never brick KOReader.
 5. Swaps the validated files into place, records `plugin_version` and `plugin_commit_sha`, and prompts to restart KOReader.
 
-If any download or syntax check fails, the staging directory is removed and your existing plugin files remain untouched. `githubsync_config.lua` is never overwritten or deleted.
+If any download or syntax check fails, the staging directory is removed and your existing plugin files remain untouched. `githubsync_config.lua` and `githubsync_auth.json` are never overwritten or deleted.
 
 For first-time installation, grab `githubsync.koplugin.zip` from the [latest GitHub Release](https://github.com/nhoelterhoff/githubsync.koplugin/releases/latest).
 

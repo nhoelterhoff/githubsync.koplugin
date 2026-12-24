@@ -1,17 +1,24 @@
 --[[--
 GitHub Sync configuration template.
 
-Copy this file to one of:
-  * koreader/settings/githubsync_config.lua     (preferred)
-  * koreader/plugins/githubsync.koplugin/githubsync_config.lua
+Zero-USB quickstart (recommended):
+  You do not need this file to sign in! Install githubsync.koplugin, restart
+  KOReader, and open:
+    Tools → GitHub Sync → Sign in with GitHub
+  The plugin uses GitHub App Device Flow (with automatic silent token refresh)
+  and lets you pick your reading repository directly on the e-reader.
 
-Edit it on a computer, then copy it to the device. Do not type the token
-on the e-reader keyboard.
+Optional prefilled config (or manual PAT fallback):
+  Copy this file to one of:
+    * koreader/settings/githubsync_config.lua     (preferred)
+    * koreader/plugins/githubsync.koplugin/githubsync_config.lua
 
-Create a fine-grained personal access token scoped to this one repository:
-  GitHub → Settings → Developer settings → Fine-grained tokens
-  Repository access: only the sync repository
-  Permissions: Contents = Read and write
+  You can prefill owner, repo, branch, and preferences here while omitting
+  `token` (or leaving it empty) so Device Flow supplies the OAuth token without
+  needing a PAT. Or set `token` to a fine-grained PAT to override Device Flow:
+    GitHub → Settings → Developer settings → Fine-grained tokens
+    Repository access: only the sync repository
+    Permissions: Contents = Read and write
 ]]
 
 return {
@@ -24,8 +31,14 @@ return {
     -- Branch to read EPUBs from and write metadata to.
     branch = "main",
 
-    -- Fine-grained personal access token. Keep this file private.
-    token = "github_pat_xxx",
+    -- Optional fine-grained personal access token.
+    -- Omit or leave empty to authenticate via Tools → GitHub Sync → Sign in with GitHub.
+    -- When set, this token takes precedence over Device Flow auth.
+    token = "",
+
+    -- Optional GitHub App Client ID override for self-hosted GitHub Apps.
+    -- Leave empty to use the built-in public githubsync.koplugin GitHub App.
+    -- github_app_client_id = "Iv23li...",
 
     -- Folders inside the repository.
     epubs_path = "epubs",

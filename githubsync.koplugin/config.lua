@@ -13,12 +13,14 @@ local Fs = require("fsutil")
 local Config = {}
 
 Config.FILENAME = "githubsync_config.lua"
+Config.AUTH_FILENAME = "githubsync_auth.json"
 
 Config.DEFAULTS = {
     owner = "",
     repo = "",
     branch = "main",
     token = "",
+    github_app_client_id = "",
     epubs_path = "epubs",
     highlights_path = "highlights",
     metadata_path = "metadata",
@@ -126,6 +128,7 @@ function Config.normalize(raw, opts)
     cfg.repo = as_string(raw.repo, cfg.repo)
     cfg.branch = as_string(raw.branch, cfg.branch)
     cfg.token = as_string(raw.token, cfg.token)
+    cfg.github_app_client_id = as_string(raw.github_app_client_id, cfg.github_app_client_id)
     cfg.epubs_path = as_string(raw.epubs_path, cfg.epubs_path):gsub("^/+", ""):gsub("/+$", "")
     cfg.highlights_path = as_string(raw.highlights_path, cfg.highlights_path):gsub("^/+", ""):gsub("/+$", "")
     cfg.metadata_path = as_string(raw.metadata_path, cfg.metadata_path):gsub("^/+", ""):gsub("/+$", "")
@@ -181,6 +184,9 @@ function Config.apply_overrides(cfg, overrides)
         merged[k] = v
     end
     local keys = {
+        "owner",
+        "repo",
+        "branch",
         "auto_sync",
         "auto_update",
         "mirror_delete",
@@ -202,17 +208,37 @@ function Config.apply_overrides(cfg, overrides)
     return merged
 end
 
+local function has_real_token(token)
+    if type(token) ~= "string" or token == "" then
+        return false
+    end
+    if token:find("your_") or token:find("github_pat_xxx") then
+        return false
+    end
+    return true
+end
+
+local function has_real_name(value)
+    if type(value) ~= "string" or value == "" then
+        return false
+    end
+    if value:find("your%-") then
+        return false
+    end
+    return true
+end
+
 function Config.is_configured(cfg)
     if not cfg then
         return false, "missing configuration"
     end
-    if not cfg.owner or cfg.owner == "" or cfg.owner:find("your%-") then
+    if not has_real_name(cfg.owner) then
         return false, "GitHub owner is not set"
     end
-    if not cfg.repo or cfg.repo == "" or cfg.repo:find("your%-") then
+    if not has_real_name(cfg.repo) then
         return false, "GitHub repository is not set"
     end
-    if not cfg.token or cfg.token == "" or cfg.token:find("your_") or cfg.token:find("github_pat_xxx") then
+    if not has_real_token(cfg.token) and not cfg._has_refresh_token then
         return false, "GitHub token is not set"
     end
     return true
@@ -260,6 +286,26 @@ function Config.find_config_file(opts)
     return nil, candidates
 end
 
+local function load_auth_file(opts)
+    local auth_path = opts.auth_path
+    if (not auth_path or auth_path == "") and opts.plugin_dir and opts.plugin_dir ~= "" then
+        auth_path = Fs.join(opts.plugin_dir, Config.AUTH_FILENAME)
+    end
+    if not auth_path or not Fs.is_file(auth_path) then
+        return nil, auth_path
+    end
+    local raw = Fs.read(auth_path)
+    if not raw or raw == "" then
+        return nil, auth_path
+    end
+    local json = Compat.json()
+    local data = json.decode(raw)
+    if type(data) ~= "table" then
+        return nil, auth_path
+    end
+    return data, auth_path
+end
+
 function Config.load(opts)
     opts = opts or {}
     local path, candidates = Config.find_config_file(opts)
@@ -274,6 +320,31 @@ function Config.load(opts)
         source = path
     end
     local cfg = Config.normalize(raw, opts)
+    local auth, auth_path = load_auth_file(opts)
+    if has_real_token(cfg.token) then
+        cfg._auth_mode = "pat"
+    elseif auth and ((type(auth.access_token) == "string" and auth.access_token ~= "")
+        or (type(auth.refresh_token) == "string" and auth.refresh_token ~= "")) then
+        cfg.token = type(auth.access_token) == "string" and auth.access_token or ""
+        cfg._auth_mode = "device_flow"
+        cfg._auth_login = type(auth.login) == "string" and auth.login or nil
+        cfg._auth_path = auth_path
+        cfg._has_refresh_token = type(auth.refresh_token) == "string" and auth.refresh_token ~= ""
+        if source == "defaults" and auth_path then
+            source = auth_path
+        end
+    end
+    if auth then
+        if not has_real_name(cfg.owner) and has_real_name(auth.owner) then
+            cfg.owner = auth.owner
+        end
+        if not has_real_name(cfg.repo) and has_real_name(auth.repo) then
+            cfg.repo = auth.repo
+        end
+        if (not raw.branch or raw.branch == "") and type(auth.branch) == "string" and auth.branch ~= "" then
+            cfg.branch = auth.branch
+        end
+    end
     cfg = Config.apply_overrides(cfg, opts.overrides)
     cfg._source = source
     cfg._candidates = candidates
