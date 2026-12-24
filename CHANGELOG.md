@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
+### Fixed
+
+- Remove unsupported `redirect = true` option from `ssl.https.request` in `github_api.lua`, which caused LuaSec on KOReader to reject every HTTPS request (`redirect not supported`) during Device Flow sign-in, GitHub API calls, and self-updates.
+- Capture all return values from `https.request` directly instead of `socket.skip(1, ...)` so transport errors return `nil, err` cleanly instead of treating the error string as an HTTP status code.
+- Implement safe manual redirect following (up to 5 hops) with relative `Location` resolution, `301`/`302`/`303` vs `307`/`308` method/body handling, cross-host `Authorization` header stripping, and clean `dest_path` truncation/cleanup.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added
@@ -31,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automatic plugin self-updater supporting both `releases` (default) and `main` update channels, with `loadfile()` syntax validation and protection for `githubsync_config.lua`.
 - Offline unit test suite running under both Lua 5.4 and LuaJIT, `luacheck` linting, and release packaging workflow.
 
-[Unreleased]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/nhoelterhoff/githubsync.koplugin/releases/tag/v0.1.0
