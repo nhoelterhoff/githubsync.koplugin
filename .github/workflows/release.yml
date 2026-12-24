@@ -94,5 +94,5 @@ jobs:
           else
             gh release create "$TAG" "$VERSIONED_ZIP" "$GENERIC_ZIP" \
               --title "$TAG" \
-              --generate-release-notes
+              --generate-notes
           fi
