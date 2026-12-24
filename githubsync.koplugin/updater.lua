@@ -106,6 +106,46 @@ function Updater:make_api(use_token)
     }, self.http_request)
 end
 
+function Updater.read_installed_version(plugin_dir)
+    if not plugin_dir or plugin_dir == "" then
+        return nil
+    end
+    local meta_path = Fs.join(plugin_dir, "_meta.lua")
+    if not Fs.is_file(meta_path) then
+        return nil
+    end
+    local raw = Fs.read(meta_path)
+    if type(raw) ~= "string" then
+        return nil
+    end
+    local ver = raw:match('version%s*=%s*"([^"]+)"') or raw:match("version%s*=%s*'([^']+)'")
+    return ver
+end
+
+function Updater:fetch_latest_release()
+    local has_token = self.config and self.config.token and self.config.token ~= ""
+    local api, err = self:make_api(has_token)
+    if not api then
+        return nil, nil, err
+    end
+    local release, rerr, code = api:get_latest_release()
+    if release then
+        return release, api
+    end
+    if not self.api and has_token and rerr and (tostring(rerr):find("401") or tostring(rerr):find("403")) then
+        local public_api, perr = self:make_api(false)
+        if public_api then
+            local pub_rel, pub_err, pub_code = public_api:get_latest_release()
+            if pub_rel then
+                return pub_rel, public_api
+            end
+            return nil, nil, pub_err or rerr, pub_code or code
+        end
+        return nil, nil, perr or rerr, code
+    end
+    return nil, nil, rerr, code
+end
+
 function Updater:fetch_latest_sha(branch)
     local has_token = self.config and self.config.token and self.config.token ~= ""
     local api, err = self:make_api(has_token)
@@ -231,24 +271,65 @@ function Updater:check_and_update(opts)
         end
     end
 
-    local branch = cfg.plugin_branch or Config.DEFAULTS.plugin_branch
-    local latest_sha, api, sha_err = self:fetch_latest_sha(branch)
-    if not latest_sha then
-        return {
-            ok = false,
-            updated = false,
-            error = sha_err or "failed to fetch latest commit SHA",
-        }
+    local channel = (cfg.update_channel or Config.DEFAULTS.update_channel or "releases"):lower()
+    local latest_sha, api, sha_err, release_tag
+
+    if channel == "releases" then
+        local release, rel_api, rel_err, rel_code = self:fetch_latest_release()
+        if not release then
+            if rel_code == 404 then
+                state.last_update_check = now()
+                self:save_state(state)
+                return {
+                    ok = true,
+                    updated = false,
+                    up_to_date = true,
+                    skipped = true,
+                    reason = "no published release yet",
+                    version = Updater.read_installed_version(self.plugin_dir),
+                }
+            end
+            return {
+                ok = false,
+                updated = false,
+                error = rel_err or "failed to fetch latest release",
+            }
+        end
+        release_tag = release.tag_name
+        local tag_sha, terr = rel_api:get_branch_sha(release_tag)
+        if not tag_sha then
+            return {
+                ok = false,
+                updated = false,
+                error = terr or ("failed to resolve release tag " .. tostring(release_tag)),
+            }
+        end
+        latest_sha = tag_sha
+        api = rel_api
+    else
+        local branch = cfg.plugin_branch or Config.DEFAULTS.plugin_branch
+        latest_sha, api, sha_err = self:fetch_latest_sha(branch)
+        if not latest_sha then
+            return {
+                ok = false,
+                updated = false,
+                error = sha_err or "failed to fetch latest commit SHA",
+            }
+        end
     end
 
     if state.plugin_commit_sha and state.plugin_commit_sha == latest_sha then
         state.last_update_check = now()
+        if release_tag then
+            state.plugin_version = release_tag
+        end
         self:save_state(state)
         return {
             ok = true,
             updated = false,
             up_to_date = true,
             sha = latest_sha,
+            version = release_tag or Updater.read_installed_version(self.plugin_dir),
         }
     end
 
@@ -325,6 +406,9 @@ function Updater:check_and_update(opts)
 
     local previous_sha = state.plugin_commit_sha
     state.plugin_commit_sha = latest_sha
+    if release_tag then
+        state.plugin_version = release_tag
+    end
     state.last_update_check = now()
     self:save_state(state)
 
@@ -332,6 +416,7 @@ function Updater:check_and_update(opts)
         ok = true,
         updated = true,
         sha = latest_sha,
+        version = release_tag or Updater.read_installed_version(self.plugin_dir),
         previous_sha = previous_sha,
         files_updated = #files,
     }

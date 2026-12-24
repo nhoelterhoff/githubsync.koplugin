@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Lua 5.4 and LuaJIT
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lua5.4 luajit
+
+      - name: Run unit tests under Lua 5.4
+        run: lua5.4 tests/run.lua
+
+      - name: Run unit tests under LuaJIT
+        run: luajit tests/run.lua
+
+      - name: Verify loadfile() on all runtime Lua files
+        run: |
+          for f in githubsync.koplugin/*.lua; do
+            lua5.4 -e "assert(loadfile('$f'))"
+            luajit -e "assert(loadfile('$f'))"
+          done
+
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install luacheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lua-check
+
+      - name: Run luacheck
+        run: luacheck githubsync.koplugin tests
+
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install zip tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zip unzip
+
+      - name: Package plugin zip
+        run: sh scripts/package.sh
+
+      - name: Verify zip contents
+        run: |
+          LISTING=$(unzip -Z1 dist/githubsync.koplugin.zip)
+          echo "$LISTING" | grep -qx "githubsync.koplugin/_meta.lua"
+          echo "$LISTING" | grep -qx "githubsync.koplugin/main.lua"
+          echo "$LISTING" | grep -qx "githubsync.koplugin/updater.lua"
+          if echo "$LISTING" | grep -q "githubsync_config.lua"; then
+            echo "ERROR: githubsync_config.lua must not be packaged" >&2
+            exit 1
+          fi

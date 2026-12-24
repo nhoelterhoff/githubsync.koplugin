@@ -71,6 +71,11 @@ return {
     -- Automatically check for plugin updates during sync.
     auto_update = true,
 
+    -- Plugin update channel:
+    --   "releases" (default): track the latest published GitHub Release tag
+    --   "main": track the latest commit on plugin_branch (bleeding-edge)
+    update_channel = "releases",
+
     -- GitHub repository and branch used for plugin self-updates.
     -- Point this at your own fork if you maintain a custom version.
     plugin_repo = "nhoelterhoff/githubsync.koplugin",

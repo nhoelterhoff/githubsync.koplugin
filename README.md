@@ -1,5 +1,9 @@
 # GitHub Sync for KOReader
 
+[![CI](https://github.com/nhoelterhoff/githubsync.koplugin/actions/workflows/ci.yml/badge.svg)](https://github.com/nhoelterhoff/githubsync.koplugin/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/nhoelterhoff/githubsync.koplugin)](https://github.com/nhoelterhoff/githubsync.koplugin/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Sync EPUBs and reading metadata with a GitHub repository you own. No self-hosted server is required: the plugin talks to the GitHub API from the reader.
 
 It is meant to be reused. Point it at your own private or public repo, drop books into `epubs/`, and let KOReader keep a local folder in sync.
@@ -15,6 +19,14 @@ It is meant to be reused. Point it at your own private or public repo, drop book
 - Automatically updates the plugin from GitHub on sync, validating every `.lua` file with `loadfile()` before swapping files and never touching `githubsync_config.lua`.
 
 Unread and in-progress books stay on the device for as long as they remain in `epubs/` on GitHub.
+
+## Install with an AI agent
+
+Paste this repository URL into Cursor, Claude Code, Codex, or Grok Bot with:
+
+> Install and configure `https://github.com/nhoelterhoff/githubsync.koplugin` on my e-reader following `skills/install-githubsync/SKILL.md`.
+
+Agents automatically pick up [AGENTS.md](AGENTS.md) and [skills/install-githubsync/SKILL.md](skills/install-githubsync/SKILL.md) to guide you through creating the private reading repo, scoping a fine-grained PAT, downloading the latest release, and writing `githubsync_config.lua`.
 
 ## 3-step setup
 
@@ -37,8 +49,8 @@ Unread and in-progress books stay on the device for as long as they remain in `e
    - Fill in `owner`, `repo`, and `token`.
    - Do not type the token on the e-reader keyboard.
 
-3. **Copy the plugin and config to the device**
-   - Copy `githubsync.koplugin/` into KOReader's `plugins` folder.
+3. **Install the plugin and config on the device**
+   - Download `githubsync.koplugin.zip` from the [latest GitHub Release](https://github.com/nhoelterhoff/githubsync.koplugin/releases/latest) and extract `githubsync.koplugin/` into KOReader's `plugins` folder.
    - Copy `githubsync_config.lua` into KOReader's `settings` folder (preferred) or into the plugin folder.
    - Restart KOReader. Open **Tools → GitHub Sync**.
 
@@ -118,30 +130,35 @@ Automatic sync runs on Wi-Fi connect, resume, and book close, at most once per `
 | `auto_sync` | `true` | Sync on network, resume, and close |
 | `min_sync_interval_sec` | `1800` | Debounce for automatic sync |
 | `auto_update` | `true` | Check for plugin updates automatically during sync |
+| `update_channel` | `releases` | `releases` (latest GitHub Release tag) or `main` (bleeding-edge branch commits) |
 | `plugin_repo` | `nhoelterhoff/githubsync.koplugin` | GitHub repository (`owner/repo`) used for plugin self-updates |
-| `plugin_branch` | `main` | Branch used for plugin self-updates |
+| `plugin_branch` | `main` | Branch used when `update_channel = "main"` |
 
 ## Automatic plugin updates
 
-When `auto_update = true` (the default), the plugin checks `plugin_branch` on `plugin_repo` during sync (and on demand via **Tools → GitHub Sync → Check for plugin update**).
+When `auto_update = true` (the default), the plugin checks `plugin_repo` during sync (and on demand via **Tools → GitHub Sync → Check for plugin update**).
 
-1. Fetches the latest commit SHA for `plugin_branch` (works unauthenticated for public repos, or uses your token if configured).
+- **`update_channel = "releases"`** *(default)*: tracks the latest published GitHub Release tag (e.g. `v0.1.0`). If no release has been published yet, it skips cleanly without error.
+- **`update_channel = "main"`**: tracks the latest commit on `plugin_branch` for bleeding-edge updates.
+
+1. Resolves the target release tag or branch commit SHA (works unauthenticated for public repos, or uses your token if configured).
 2. Compares it with `plugin_commit_sha` in `githubsync_state.json`. If unchanged, it returns immediately.
 3. Downloads all files under `githubsync.koplugin/` at that commit into a temporary staging directory, skipping `githubsync_config.lua`.
 4. Validates every `.lua` file with `loadfile()` so a syntax error can never brick KOReader.
-5. Swaps the validated files into place, records `plugin_commit_sha`, and prompts to restart KOReader.
+5. Swaps the validated files into place, records `plugin_version` and `plugin_commit_sha`, and prompts to restart KOReader.
 
 If any download or syntax check fails, the staging directory is removed and your existing plugin files remain untouched. `githubsync_config.lua` is never overwritten or deleted.
 
-For first-time installation, grab the latest `githubsync.koplugin.zip` from the rolling `latest` GitHub Release.
+For first-time installation, grab `githubsync.koplugin.zip` from the [latest GitHub Release](https://github.com/nhoelterhoff/githubsync.koplugin/releases/latest).
 
 ## Development
 
-```sh
-lua tests/run.lua
-# or
-luajit tests/run.lua
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, testing, linting, and PR guidelines.
 
+```sh
+lua5.4 tests/run.lua
+luajit tests/run.lua
+luacheck githubsync.koplugin tests
 sh scripts/package.sh
 ```
 
@@ -156,6 +173,12 @@ The zip is written to `dist/githubsync.koplugin.zip` with `githubsync.koplugin/`
 - **A finished book is still on the device.** Open the book once so KOReader writes `percent_finished` or mark it complete. Then sync again. Check **Last sync status** for an archive error.
 - **A book vanished locally.** If it left `epubs/` on GitHub, `mirror_delete` removes the local copy after backing up highlights. Look in `archive/`, `highlights/`, and `metadata/`.
 - **Stats were skipped.** `statistics.sqlite3` is uploaded only when it exists and is under GitHub's 100 MB file limit.
+
+## Changelog, Contributing, and Security
+
+- [CHANGELOG.md](CHANGELOG.md) — version history
+- [CONTRIBUTING.md](CONTRIBUTING.md) — development setup and PR guidelines
+- [SECURITY.md](SECURITY.md) — vulnerability reporting and token least-privilege guidance
 
 ## License
 

@@ -158,7 +158,11 @@ function GitHubSync:runSync(opts)
     local configured, cerr = Config.is_configured(engine.config)
     if not configured then
         if opts.manual then
-            self:showInfo(T(_("GitHub Sync is not configured yet.\n\n%1\n\nCopy config.example.lua to settings/githubsync_config.lua and edit it on a computer."), tostring(cerr)))
+            local msg = _(
+                "GitHub Sync is not configured yet.\n\n%1\n\n"
+                .. "Copy config.example.lua to settings/githubsync_config.lua and edit it on a computer."
+            )
+            self:showInfo(T(msg, tostring(cerr)))
         else
             logger.info("GitHub Sync: skipping auto sync,", cerr)
         end
@@ -283,6 +287,10 @@ function GitHubSync:checkForPluginUpdate(opts)
         return res
     end
     if res.skipped then
+        if res.up_to_date and opts.manual then
+            local label = res.version or _("unknown")
+            self:showInfo(T(_("GitHub Sync is up to date (%1)."), label))
+        end
         return res
     end
     if not res.ok then
@@ -294,7 +302,8 @@ function GitHubSync:checkForPluginUpdate(opts)
     end
     if res.up_to_date and opts.manual then
         local short_sha = res.sha and res.sha:sub(1, 7) or "unknown"
-        self:showInfo(T(_("GitHub Sync is already up to date (%1)."), short_sha))
+        local label = res.version and (res.version .. " / " .. short_sha) or short_sha
+        self:showInfo(T(_("GitHub Sync is already up to date (%1)."), label))
     end
     return res
 end
@@ -412,22 +421,30 @@ end
 function GitHubSync:onLastSyncStatus()
     local engine = SyncEngine:new{ state_path = self.state_path }
     local state = engine:load_state()
+    local installed_ver = Updater.read_installed_version(self.plugin_dir)
+    local text
     if not state.last_sync then
-        self:showInfo(_("GitHub Sync has not run yet."))
-        return
-    end
-    local when = os.date("%Y-%m-%d %H:%M:%S", state.last_sync)
-    local text = T(_("Last sync: %1\n%2"), when, state.last_result or "")
-    if state.last_error then
-        text = text .. "\n\n" .. T(_("Error: %1"), state.last_error)
+        text = _("GitHub Sync has not run yet.")
+    else
+        local when = os.date("%Y-%m-%d %H:%M:%S", state.last_sync)
+        text = T(_("Last sync: %1\n%2"), when, state.last_result or "")
+        if state.last_error then
+            text = text .. "\n\n" .. T(_("Error: %1"), state.last_error)
+        end
     end
     local cfg = self:loadConfig()
     if cfg then
         text = text .. "\n\n" .. T(_("Config: %1"), cfg._source or "defaults")
         text = text .. "\n" .. T(_("Download folder: %1"), cfg.download_dir)
     end
-    if state.plugin_commit_sha then
-        text = text .. "\n" .. T(_("Plugin version: %1"), tostring(state.plugin_commit_sha):sub(1, 7))
+    local version_label = state.plugin_version or (installed_ver and ("v" .. installed_ver))
+    if version_label and state.plugin_commit_sha then
+        version_label = version_label .. " (" .. tostring(state.plugin_commit_sha):sub(1, 7) .. ")"
+    elseif not version_label and state.plugin_commit_sha then
+        version_label = tostring(state.plugin_commit_sha):sub(1, 7)
+    end
+    if version_label then
+        text = text .. "\n" .. T(_("Plugin version: %1"), version_label)
     end
     self:showInfo(text)
 end
@@ -484,7 +501,8 @@ function GitHubSync:reloadConfig()
     if configured then
         self:showInfo(T(_("Reloaded configuration from:\n%1"), cfg._source or ""))
     else
-        self:showInfo(T(_("Config reloaded from %1, but it is incomplete:\n%2"), cfg._source or "defaults", tostring(cerr)))
+        local msg = _("Config reloaded from %1, but it is incomplete:\n%2")
+        self:showInfo(T(msg, cfg._source or "defaults", tostring(cerr)))
     end
 end
 

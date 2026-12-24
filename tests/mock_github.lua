@@ -16,8 +16,10 @@ function MockGitHub:new(opts)
         repo = opts.repo or "library",
         branch = opts.branch or "main",
         commit_sha = opts.commit_sha or "1111111111111111111111111111111111111111",
+        latest_release = opts.latest_release,
         files = {},
         fail_commit = false,
+        fail_release = false,
         fail_list = false,
         fail_download = false,
         fail_download_paths = {},
@@ -62,6 +64,16 @@ function MockGitHub:request(opts)
             default_branch = self.branch,
             permissions = { pull = true, push = true },
         })
+    end
+
+    if url:match("/releases/latest$") and method == "GET" then
+        if self.fail_release then
+            return 500, Json.encode({ message = "release lookup failed" })
+        end
+        if not self.latest_release then
+            return 404, Json.encode({ message = "Not Found" })
+        end
+        return json_response(200, self.latest_release)
     end
 
     if url:find("/commits/", 1, true) and method == "GET" then
