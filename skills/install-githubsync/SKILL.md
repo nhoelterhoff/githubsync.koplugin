@@ -125,6 +125,13 @@ If the e-reader is not connected yet, give the user the exact target paths for t
 
 4. Remove `/tmp/githubsync.koplugin.zip` once installed.
 
+5. **macOS only:** FAT32 USB volumes may get AppleDouble `._*` sidecar files. Clean them up before ejecting:
+
+   ```sh
+   find "<PLUGINS_DIR>/githubsync.koplugin" -name '._*' -delete
+   rm -f "<SETTINGS_DIR>/._githubsync_config.lua"
+   ```
+
 ## Step 6: Eject, install the GitHub App on the reading repo, sign in, and verify
 
 1. Safely eject the e-reader (`diskutil eject /Volumes/...` on macOS, `umount` on Linux, or Safely Remove Hardware on Windows).
@@ -139,6 +146,9 @@ If the e-reader is not connected yet, give the user the exact target paths for t
    - If `owner`/`repo` were prefilled in `githubsync_config.lua`, the plugin uses them immediately; otherwise pick `<owner>/<repo>` in the on-device repository picker.
 5. Run **Tools → GitHub Sync → Test connection** to confirm access.
 6. Run **Tools → GitHub Sync → Sync now** to verify the first sync.
+7. Tell the user where synced EPUBs land and when auto-sync runs:
+   - **Default download folder:** `documents/Daily` on Kindle (`/mnt/us/documents/Daily`), `Daily` on Kobo, `Books/Daily` on PocketBook and Android. Change it via **Tools → GitHub Sync → Settings → Set download folder**.
+   - **Auto-sync:** runs when the device wakes, connects to Wi-Fi, or closes a book. It does not run while the device is asleep, and waits at least 30 minutes between syncs by default.
 
 ## Convert articles & documents to EPUB (`scripts/to_epub.py`)
 
