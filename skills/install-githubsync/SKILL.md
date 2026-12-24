@@ -125,16 +125,20 @@ If the e-reader is not connected yet, give the user the exact target paths for t
 
 4. Remove `/tmp/githubsync.koplugin.zip` once installed.
 
-## Step 6: Eject, sign in on the e-reader, and verify
+## Step 6: Eject, install the GitHub App on the reading repo, sign in, and verify
 
 1. Safely eject the e-reader (`diskutil eject /Volumes/...` on macOS, `umount` on Linux, or Safely Remove Hardware on Windows).
 2. Restart KOReader fully.
-3. *(Device Flow — recommended)* On the e-reader, open **Tools → GitHub Sync → Sign in with GitHub**:
+3. *(Device Flow — recommended)* **Install the GitHub App on `<owner>/<repo>`** (required for private repositories):
+   - Open [https://github.com/apps/koreader-github-sync](https://github.com/apps/koreader-github-sync) (or [https://github.com/apps/koreader-github-sync/installations/new](https://github.com/apps/koreader-github-sync/installations/new)) in a browser.
+   - Click **Install** → **Only select repositories** → select `<owner>/<repo>` (this grants **Contents: Read and write** on that repo only).
+   - Without this repository installation, GitHub returns `HTTP 404` on private repos even after Device Flow sign-in succeeds.
+4. *(Device Flow — recommended)* On the e-reader, open **Tools → GitHub Sync → Sign in with GitHub**:
    - Scan the QR code (or visit `github.com/login/device` on a phone/computer) and enter the shown code.
-   - Authorize the GitHub App and grant it access to the reading repository.
-   - If `owner`/`repo` were prefilled in `githubsync_config.lua`, the plugin uses them immediately; otherwise pick the reading repository in the on-device picker.
-4. Run **Tools → GitHub Sync → Test connection** to confirm access.
-5. Run **Tools → GitHub Sync → Sync now** to verify the first sync.
+   - Authorize the GitHub App.
+   - If `owner`/`repo` were prefilled in `githubsync_config.lua`, the plugin uses them immediately; otherwise pick `<owner>/<repo>` in the on-device repository picker.
+5. Run **Tools → GitHub Sync → Test connection** to confirm access.
+6. Run **Tools → GitHub Sync → Sync now** to verify the first sync.
 
 ## Convert articles & documents to EPUB (`scripts/to_epub.py`)
 
@@ -189,7 +193,7 @@ Remove `prepared.json` from `epubs/` (or write `--out-dir` to a staging director
 | --- | --- | --- |
 | **GitHub Sync** missing from **Tools** menu | Wrong folder nesting (e.g. `plugins/githubsync.koplugin/githubsync.koplugin/`) | Ensure `<plugins>/githubsync.koplugin/_meta.lua` exists and restart KOReader. |
 | Sync skipped or fails immediately | Device Wi-Fi is off | Turn on Wi-Fi on the e-reader and run **Tools → GitHub Sync → Sync now**. |
-| No repositories shown in **Select repository** | GitHub App not granted access to the reading repo | Open GitHub App installation settings on github.com, grant access to the reading repo, then retry **Select repository**. |
-| `404 Not Found` on a private repo | Token/app is not granted access to the repo, or `owner`/`repo` has a typo | Check `owner`/`repo` (or re-run **Select repository**) and verify repository access. |
+| No repositories shown in **Select repository** | GitHub App not installed on the reading repo | Open [https://github.com/apps/koreader-github-sync](https://github.com/apps/koreader-github-sync) → **Install** → **Only select repositories** → `<owner>/<repo>`, then retry **Select repository**. |
+| `404 Not Found` on a private repo | GitHub App is not installed on `<owner>/<repo>` yet (Device Flow), PAT lacks access, or `owner`/`repo` has a typo | For Device Flow, install the app on `<owner>/<repo>` at [https://github.com/apps/koreader-github-sync](https://github.com/apps/koreader-github-sync) (**Only select repositories**). For PAT, verify the token has **Contents: Read and write** on `<owner>/<repo>`. |
 | `403 Forbidden` when uploading highlights or archiving | Token only has read-only access | Ensure the GitHub App or fine-grained PAT has **Contents: Read and write**. |
 | Config changes not picked up | KOReader cached the old config | Run **Tools → GitHub Sync → Settings → Reload config file** or restart KOReader. |

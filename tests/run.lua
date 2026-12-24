@@ -1497,6 +1497,118 @@ local function test_default_http_request_luasec_and_redirects()
     if good then ok(name) end
 end
 
+local function test_repo_404_error_formatting()
+    local name = "repo 404 error formatting for device flow, custom app, PAT, and non-404 passthrough"
+    local good = true
+
+    -- 1. Auth install URL helpers
+    good = assert_eq(name .. " default url nil", Auth.app_install_url(nil), Auth.DEFAULT_GITHUB_APP_URL) and good
+    good = assert_eq(name .. " default url empty", Auth.app_install_url(""), Auth.DEFAULT_GITHUB_APP_URL) and good
+    good = assert_eq(
+        name .. " default url explicit",
+        Auth.app_install_url(Auth.DEFAULT_GITHUB_APP_CLIENT_ID),
+        Auth.DEFAULT_GITHUB_APP_URL
+    ) and good
+    good = assert_eq(
+        name .. " default display url",
+        Auth.install_url_for_display(nil),
+        "github.com/apps/koreader-github-sync"
+    ) and good
+    good = assert_eq(
+        name .. " custom app url",
+        Auth.app_install_url("Iv23liCustomAppId"),
+        Auth.INSTALLATIONS_SETTINGS_URL
+    ) and good
+    good = assert_eq(
+        name .. " custom app display url",
+        Auth.install_url_for_display("Iv23liCustomAppId"),
+        "github.com/settings/installations"
+    ) and good
+
+    -- Helper to create a mock HTTP responder returning a fixed status
+    local function make_status_engine(cfg_overrides, status_code, body_json)
+        local cfg = Config.normalize(cfg_overrides or {})
+        cfg._auth_mode = cfg_overrides._auth_mode
+        local api = GitHubAPI:new(cfg, function()
+            return status_code, body_json or '{"message":"Not Found"}', {}
+        end)
+        return SyncEngine:new({
+            config = cfg,
+            api = api,
+        })
+    end
+
+    -- 2. Device flow 404 with default GitHub App
+    local df_engine = make_status_engine({
+        owner = "alice",
+        repo = "reading-repo",
+        token = "ghu_device_token",
+        _auth_mode = "device_flow",
+    }, 404)
+    local df_info, df_err = df_engine:test_connection()
+    good = assert_eq(name .. " df 404 nil info", df_info, nil) and good
+    good = assert_true(name .. " df 404 names repo", tostring(df_err):find("alice/reading-repo", 1, true) ~= nil) and good
+    good = assert_true(
+        name .. " df 404 mentions app url",
+        tostring(df_err):find("github.com/apps/koreader-github-sync", 1, true) ~= nil
+    ) and good
+    good = assert_true(
+        name .. " df 404 mentions Select repository",
+        tostring(df_err):find("Select repository", 1, true) ~= nil
+    ) and good
+
+    -- 3. Device flow 404 with custom github_app_client_id
+    local custom_engine = make_status_engine({
+        owner = "alice",
+        repo = "reading-repo",
+        token = "ghu_device_token",
+        github_app_client_id = "Iv23liCustomAppId",
+        _auth_mode = "device_flow",
+    }, 404)
+    local custom_info, custom_err = custom_engine:test_connection()
+    good = assert_eq(name .. " custom 404 nil info", custom_info, nil) and good
+    good = assert_true(
+        name .. " custom 404 falls back to settings/installations",
+        tostring(custom_err):find("github.com/settings/installations", 1, true) ~= nil
+    ) and good
+
+    -- 4. PAT 404
+    local pat_engine = make_status_engine({
+        owner = "bob",
+        repo = "private-books",
+        token = "github_pat_123",
+        _auth_mode = "pat",
+    }, 404)
+    local pat_info, pat_err = pat_engine:test_connection()
+    good = assert_eq(name .. " pat 404 nil info", pat_info, nil) and good
+    good = assert_true(name .. " pat 404 names repo", tostring(pat_err):find("bob/private-books", 1, true) ~= nil) and good
+    good = assert_true(
+        name .. " pat 404 mentions Personal Access Token",
+        tostring(pat_err):find("Personal Access Token", 1, true) ~= nil
+    ) and good
+    good = assert_true(
+        name .. " pat 404 mentions Contents: Read and write",
+        tostring(pat_err):find("Contents: Read and write", 1, true) ~= nil
+    ) and good
+
+    -- 5. Non-404 errors remain unchanged
+    local err_403_engine = make_status_engine({
+        owner = "alice",
+        repo = "reading-repo",
+        token = "ghu_device_token",
+        _auth_mode = "device_flow",
+    }, 403, '{"message":"Resource not accessible by integration"}')
+    local _, err_403 = err_403_engine:test_connection()
+    good = assert_eq(name .. " 403 unchanged", err_403, "GitHub HTTP 403: Resource not accessible by integration") and good
+    good = assert_eq(
+        name .. " network error unchanged",
+        SyncEngine.format_repo_error({ owner = "a", repo = "b", _auth_mode = "device_flow" }, "timeout"),
+        "timeout"
+    ) and good
+
+    if good then ok(name) end
+end
+
 -- Run
 test_config_defaults_and_override()
 test_config_plugin_fallback()
@@ -1525,6 +1637,7 @@ test_config_prefilled_plus_device_flow_and_pat_precedence()
 test_updater_preserves_auth_json()
 test_repo_listing_and_selection()
 test_default_http_request_luasec_and_redirects()
+test_repo_404_error_formatting()
 
 io.stdout:write(string.format("\n%d passed, %d failed\n", passed, failed))
 if failed > 0 then

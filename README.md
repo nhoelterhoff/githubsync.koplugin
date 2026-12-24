@@ -47,10 +47,14 @@ Agents automatically pick up [AGENTS.md](AGENTS.md) and [skills/install-githubsy
    - Download `githubsync.koplugin.zip` from the [latest GitHub Release](https://github.com/nhoelterhoff/githubsync.koplugin/releases/latest) and extract `githubsync.koplugin/` into KOReader's `plugins` folder.
    - Restart KOReader.
 
-3. **Sign in and pick your repository on the e-reader**
+3. **Install the GitHub App on your reading repository**
+   - Open [https://github.com/apps/koreader-github-sync](https://github.com/apps/koreader-github-sync) (or [install directly](https://github.com/apps/koreader-github-sync/installations/new)), choose **Only select repositories**, and select `<owner>/<repo>`.
+   - This grants the app **Contents: Read and write** access to your reading repository (GitHub returns `404 Not Found` on private repos until the app is installed on them).
+
+4. **Sign in and pick your repository on the e-reader**
    - Open **Tools → GitHub Sync → Sign in with GitHub**.
-   - Scan the QR code (or open `github.com/login/device` on your phone/computer), enter the shown code, and grant the GitHub App access to your reading repository.
-   - Once authorized, pick your reading repository directly in KOReader (unless you already prefilled `owner`/`repo` in `githubsync_config.lua`).
+   - Scan the QR code (or open `github.com/login/device` on your phone/computer), enter the shown code, and authorize the app.
+   - Once authorized, pick `<owner>/<repo>` directly in KOReader (unless you already prefilled `owner`/`repo` in `githubsync_config.lua`).
    - Tokens refresh silently in the background (`githubsync_auth.json`) — no PAT or USB config editing required.
 
 ### Alternative: manual PAT or prefilled `githubsync_config.lua`
@@ -176,7 +180,7 @@ The zip is written to `dist/githubsync.koplugin.zip` with `githubsync.koplugin/`
 
 - **Plugin missing from the menu.** Confirm the folder is named `githubsync.koplugin` and contains `_meta.lua`. Restart KOReader fully.
 - **Not configured.** The token, owner, or repo is still the example placeholder. Edit `githubsync_config.lua` on a computer and use **Reload config file**.
-- **Test connection fails.** Check the token, repository name, and that the token can read Contents. Fine-grained tokens must include the target repository.
+- **Test connection fails (especially HTTP 404 on a private repo).** For Device Flow, make sure the GitHub App is installed on `<owner>/<repo>` at [https://github.com/apps/koreader-github-sync](https://github.com/apps/koreader-github-sync) (**Only select repositories** → `<owner>/<repo>`), or pick an accessible repo via **Select repository**. For a fine-grained PAT, check the token, repository name, and that it includes `<owner>/<repo>` with **Contents: Read and write**.
 - **Books do not download.** Confirm the files are `.epub` and live under `epubs_path` on the configured branch.
 - **A finished book is still on the device.** Open the book once so KOReader writes `percent_finished` or mark it complete. Then sync again. Check **Last sync status** for an archive error.
 - **A book vanished locally.** If it left `epubs/` on GitHub, `mirror_delete` removes the local copy after backing up highlights. Look in `archive/`, `highlights/`, and `metadata/`.

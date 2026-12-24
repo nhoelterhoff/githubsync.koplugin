@@ -876,11 +876,12 @@ function GitHubSync:openRepoPicker()
         return
     end
     if #repos == 0 then
-        self:showInfo(_(
+        local install_url = Auth.install_url_for_display(cfg.github_app_client_id)
+        self:showInfo(T(_(
             "No repositories are accessible to GitHub Sync yet.\n\n"
-            .. "Grant the GitHub Sync app access to your reading repository in your GitHub settings, "
-            .. "then try Select repository again."
-        ))
+            .. "Install the GitHub Sync app on your reading repository at %1 "
+            .. "(Only select repositories), then try Select repository again."
+        ), install_url))
         return
     end
 

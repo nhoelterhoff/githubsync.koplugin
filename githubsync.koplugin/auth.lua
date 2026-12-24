@@ -14,6 +14,8 @@ local Auth = {}
 Auth.__index = Auth
 
 Auth.DEFAULT_GITHUB_APP_CLIENT_ID = "Iv23lihcW2z8JC3FKa8c"
+Auth.DEFAULT_GITHUB_APP_URL = "https://github.com/apps/koreader-github-sync"
+Auth.INSTALLATIONS_SETTINGS_URL = "https://github.com/settings/installations"
 Auth.FILENAME = "githubsync_auth.json"
 Auth.DEVICE_CODE_URL = "https://github.com/login/device/code"
 Auth.ACCESS_TOKEN_URL = "https://github.com/login/oauth/access_token"
@@ -56,6 +58,18 @@ function Auth.default_path(plugin_dir)
         return nil
     end
     return Fs.join(plugin_dir, Auth.FILENAME)
+end
+
+function Auth.app_install_url(client_id)
+    local cid = non_empty(client_id)
+    if not cid or cid == Auth.DEFAULT_GITHUB_APP_CLIENT_ID then
+        return Auth.DEFAULT_GITHUB_APP_URL
+    end
+    return Auth.INSTALLATIONS_SETTINGS_URL
+end
+
+function Auth.install_url_for_display(client_id)
+    return (Auth.app_install_url(client_id):gsub("^https?://", ""))
 end
 
 function Auth:new(opts)
