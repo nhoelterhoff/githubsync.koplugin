@@ -1371,6 +1371,7 @@ local function test_default_http_request_luasec_and_redirects()
                 method = req.method,
                 headers = req.headers,
                 redirect = req.redirect,
+                maxredirects = req.maxredirects,
                 body = req_body,
             }
             return responder(req, #calls)
@@ -1402,6 +1403,7 @@ local function test_default_http_request_luasec_and_redirects()
     good = assert_eq(name .. " error returns nil code", code1, nil) and good
     good = assert_eq(name .. " error returns message", err1, "some error") and good
     good = assert_eq(name .. " redirect key is nil", calls[1].redirect, nil) and good
+    good = assert_eq(name .. " LuaSocket auto-redirect disabled", calls[1].maxredirects, 0) and good
     good = assert_true(name .. " error cleans up dest_path", not Fs.exists(err_dest)) and good
 
     -- 2. 302 cross-host redirect strips Authorization, preserves caller headers, and works with dest_path

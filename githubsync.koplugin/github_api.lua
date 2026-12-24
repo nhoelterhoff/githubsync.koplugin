@@ -166,6 +166,9 @@ local function default_http_request(opts)
             method = current_method,
             headers = req_headers,
             sink = sink,
+            -- LuaSec rejects a truthy `redirect`, but when it is omitted LuaSocket
+            -- follows GET redirects itself and forwards Authorization to any host.
+            maxredirects = 0,
         }
         if current_body then
             request.source = ltn12.source.string(current_body)
