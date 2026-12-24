@@ -1305,6 +1305,198 @@ local function test_repo_listing_and_selection()
     if good then ok(name) end
 end
 
+local function test_default_http_request_luasec_and_redirects()
+    local name = "default_http_request_luasec_and_redirects"
+    local tmp = tempdir()
+    local orig_https = package.loaded["ssl.https"]
+    local orig_ltn12 = package.loaded["ltn12"]
+    local orig_socketutil = package.loaded["socketutil"]
+
+    local calls = {}
+    local responder = function()
+        return nil, "unconfigured"
+    end
+
+    local fake_ltn12 = {
+        sink = {
+            table = function(t)
+                return function(chunk)
+                    if chunk then
+                        t[#t + 1] = chunk
+                    end
+                    return 1
+                end
+            end,
+            file = function(fh)
+                return function(chunk)
+                    if chunk then
+                        fh:write(chunk)
+                    else
+                        fh:close()
+                    end
+                    return 1
+                end
+            end,
+        },
+        source = {
+            string = function(s)
+                local done
+                return function()
+                    if done then
+                        return nil
+                    end
+                    done = true
+                    return s
+                end
+            end,
+        },
+    }
+
+    local fake_https = {
+        request = function(req)
+            local req_body = nil
+            if req.source then
+                local chunks = {}
+                while true do
+                    local c = req.source()
+                    if not c then
+                        break
+                    end
+                    chunks[#chunks + 1] = c
+                end
+                req_body = table.concat(chunks)
+            end
+            calls[#calls + 1] = {
+                url = req.url,
+                method = req.method,
+                headers = req.headers,
+                redirect = req.redirect,
+                maxredirects = req.maxredirects,
+                body = req_body,
+            }
+            return responder(req, #calls)
+        end,
+    }
+
+    package.loaded["ssl.https"] = fake_https
+    package.loaded["ltn12"] = fake_ltn12
+    package.loaded["socketutil"] = nil
+
+    local good = true
+
+    -- 1. Transport error returns nil, err (never string status code) and redirect is omitted
+    calls = {}
+    responder = function(req)
+        if req.redirect then
+            return nil, "redirect not supported"
+        end
+        return nil, "some error"
+    end
+    local err_dest = tmp .. "/err_dest.bin"
+    local code1, err1 = GitHubAPI.default_http_request({
+        url = "https://github.com/login/device/code",
+        method = "POST",
+        headers = { ["Accept"] = "application/json" },
+        body = "client_id=test",
+        dest_path = err_dest,
+    })
+    good = assert_eq(name .. " error returns nil code", code1, nil) and good
+    good = assert_eq(name .. " error returns message", err1, "some error") and good
+    good = assert_eq(name .. " redirect key is nil", calls[1].redirect, nil) and good
+    good = assert_eq(name .. " LuaSocket auto-redirect disabled", calls[1].maxredirects, 0) and good
+    good = assert_true(name .. " error cleans up dest_path", not Fs.exists(err_dest)) and good
+
+    -- 2. 302 cross-host redirect strips Authorization, preserves caller headers, and works with dest_path
+    calls = {}
+    responder = function(req, idx)
+        if idx == 1 then
+            req.sink("redirecting...")
+            req.sink(nil)
+            return 1, 302, { Location = "https://objects.githubusercontent.com/release/plugin.zip" }, "HTTP/1.1 302 Found"
+        end
+        req.sink("FINAL_ZIP_BYTES")
+        req.sink(nil)
+        return 1, 200, { ["Content-Type"] = "application/zip" }, "HTTP/1.1 200 OK"
+    end
+    local caller_headers = {
+        ["Authorization"] = "Bearer ghu_secret",
+        ["Accept"] = "application/octet-stream",
+    }
+    local code2, body2 = GitHubAPI.default_http_request({
+        url = "https://api.github.com/repos/owner/repo/releases/assets/1",
+        method = "GET",
+        headers = caller_headers,
+    })
+    good = assert_eq(name .. " 302 final code", code2, 200) and good
+    good = assert_eq(name .. " 302 final body", body2, "FINAL_ZIP_BYTES") and good
+    good = assert_eq(name .. " 302 hop count", #calls, 2) and good
+    good = assert_eq(name .. " 302 hop1 has auth", calls[1].headers["Authorization"], "Bearer ghu_secret") and good
+    good = assert_eq(name .. " 302 hop2 stripped auth", calls[2].headers["Authorization"], nil) and good
+    good = assert_eq(name .. " caller headers untouched", caller_headers["Authorization"], "Bearer ghu_secret") and good
+
+    -- Same 302 flow with dest_path ensures redirect body is truncated
+    calls = {}
+    local ok_dest = tmp .. "/asset.zip"
+    local code2b, body2b = GitHubAPI.default_http_request({
+        url = "https://api.github.com/repos/owner/repo/releases/assets/1",
+        method = "GET",
+        headers = caller_headers,
+        dest_path = ok_dest,
+    })
+    good = assert_eq(name .. " 302 dest_path code", code2b, 200) and good
+    good = assert_eq(name .. " 302 dest_path empty return body", body2b, "") and good
+    good = assert_eq(name .. " 302 dest_path contents", Fs.read(ok_dest), "FINAL_ZIP_BYTES") and good
+
+    -- 3. 307 preserves method + body and resolves relative Location
+    calls = {}
+    responder = function(req, idx)
+        if idx == 1 then
+            req.sink("")
+            req.sink(nil)
+            return 1, 307, { location = "/v2/upload" }, "HTTP/1.1 307 Temporary Redirect"
+        end
+        req.sink("uploaded")
+        req.sink(nil)
+        return 1, 201, {}, "HTTP/1.1 201 Created"
+    end
+    local code3, body3 = GitHubAPI.default_http_request({
+        url = "https://api.github.com/v1/upload",
+        method = "POST",
+        headers = { ["Authorization"] = "Bearer ghu_same_host" },
+        body = '{"hello":"world"}',
+    })
+    good = assert_eq(name .. " 307 final code", code3, 201) and good
+    good = assert_eq(name .. " 307 final body", body3, "uploaded") and good
+    good = assert_eq(name .. " 307 hop2 url", calls[2].url, "https://api.github.com/v2/upload") and good
+    good = assert_eq(name .. " 307 hop2 method", calls[2].method, "POST") and good
+    good = assert_eq(name .. " 307 hop2 body", calls[2].body, '{"hello":"world"}') and good
+    good = assert_eq(name .. " 307 same-host keeps auth", calls[2].headers["Authorization"], "Bearer ghu_same_host") and good
+
+    -- 4. Redirect loop > 5 hops fails cleanly
+    calls = {}
+    responder = function(req)
+        req.sink("loop")
+        req.sink(nil)
+        return 1, 302, { Location = "https://api.github.com/loop" }, "HTTP/1.1 302 Found"
+    end
+    local loop_dest = tmp .. "/loop.bin"
+    local code4, err4 = GitHubAPI.default_http_request({
+        url = "https://api.github.com/loop",
+        method = "GET",
+        dest_path = loop_dest,
+    })
+    good = assert_eq(name .. " loop returns nil", code4, nil) and good
+    good = assert_eq(name .. " loop error message", err4, "too many redirects") and good
+    good = assert_eq(name .. " loop hop count", #calls, 6) and good
+    good = assert_true(name .. " loop cleans up dest_path", not Fs.exists(loop_dest)) and good
+
+    package.loaded["ssl.https"] = orig_https
+    package.loaded["ltn12"] = orig_ltn12
+    package.loaded["socketutil"] = orig_socketutil
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
 -- Run
 test_config_defaults_and_override()
 test_config_plugin_fallback()
@@ -1332,6 +1524,7 @@ test_auth_silent_refresh_proactive_and_reactive()
 test_config_prefilled_plus_device_flow_and_pat_precedence()
 test_updater_preserves_auth_json()
 test_repo_listing_and_selection()
+test_default_http_request_luasec_and_redirects()
 
 io.stdout:write(string.format("\n%d passed, %d failed\n", passed, failed))
 if failed > 0 then

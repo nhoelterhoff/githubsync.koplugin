@@ -34,10 +34,89 @@ function GitHubAPI.encode_path(path)
     return encode_path(path)
 end
 
+local MAX_REDIRECTS = 5
+
+local function copy_headers(headers)
+    local out = {}
+    if headers then
+        for k, v in pairs(headers) do
+            out[k] = v
+        end
+    end
+    return out
+end
+
+local function get_header_ci(headers, target)
+    if type(headers) ~= "table" then
+        return nil
+    end
+    local needle = target:lower()
+    for k, v in pairs(headers) do
+        if type(k) == "string" and k:lower() == needle then
+            return v
+        end
+    end
+    return nil
+end
+
+local function delete_header_ci(headers, target)
+    if type(headers) ~= "table" then
+        return
+    end
+    local needle = target:lower()
+    for k in pairs(headers) do
+        if type(k) == "string" and k:lower() == needle then
+            headers[k] = nil
+        end
+    end
+end
+
+local function parse_url_origin(url)
+    if type(url) ~= "string" then
+        return nil, nil, nil
+    end
+    local scheme, authority, path = url:match("^([%a][%w%+%-%.]*)://([^/%?#]+)([^%?#]*)")
+    if not scheme or not authority then
+        return nil, nil, nil
+    end
+    return scheme:lower(), authority:lower(), path or ""
+end
+
+local function resolve_redirect_url(base_url, location)
+    if type(location) ~= "string" then
+        return nil
+    end
+    local loc = location:match("^%s*(.-)%s*$")
+    if loc == "" then
+        return nil
+    end
+    if loc:match("^[%a][%w%+%-%.]*://") then
+        return loc
+    end
+    local scheme, authority, base_path = parse_url_origin(base_url)
+    if not scheme or not authority then
+        return nil
+    end
+    if loc:sub(1, 2) == "//" then
+        return scheme .. ":" .. loc
+    end
+    if loc:sub(1, 1) == "/" then
+        return scheme .. "://" .. authority .. loc
+    end
+    local dir = base_path:match("^(.*)/[^/]*$") or ""
+    if dir == "" then
+        return scheme .. "://" .. authority .. "/" .. loc
+    end
+    return scheme .. "://" .. authority .. dir .. "/" .. loc
+end
+
+local function is_redirect_status(code)
+    return code == 301 or code == 302 or code == 303 or code == 307 or code == 308
+end
+
 local function default_http_request(opts)
     local https = Compat.try_require("ssl.https")
     local ltn12 = Compat.try_require("ltn12")
-    local socket = Compat.try_require("socket")
     local socketutil = Compat.try_require("socketutil")
     if not https or not ltn12 then
         return nil, "HTTPS libraries are not available"
@@ -53,59 +132,111 @@ local function default_http_request(opts)
         https.TIMEOUT = opts.timeout or 30
     end
 
-    local sink_table = {}
-    local file_handle
-    local sink
-    if opts.dest_path then
-        file_handle = io.open(opts.dest_path, "wb")
-        if not file_handle then
-            return nil, "cannot open " .. opts.dest_path
-        end
-        sink = ltn12.sink.file(file_handle)
-    else
-        sink = ltn12.sink.table(sink_table)
-    end
-
-    local request = {
-        url = opts.url,
-        method = opts.method or "GET",
-        headers = opts.headers or {},
-        sink = sink,
-        redirect = true,
-    }
-    if opts.body then
-        request.source = ltn12.source.string(opts.body)
-        request.headers["Content-Length"] = tostring(#opts.body)
-    end
-
-    local code, headers, status
-    if socket and socket.skip then
-        code, headers, status = socket.skip(1, https.request(request))
-    else
-        local a, b, c = https.request(request)
-        if type(a) == "number" then
-            code, headers, status = a, b, c
-        else
-            code, headers, status = b, c, a
+    local function reset_timeout()
+        if socketutil and socketutil.reset_timeout then
+            pcall(function()
+                socketutil:reset_timeout()
+            end)
         end
     end
 
-    if socketutil and socketutil.reset_timeout then
-        pcall(function()
-            socketutil:reset_timeout()
-        end)
-    end
+    local current_url = opts.url
+    local current_method = opts.method or "GET"
+    local current_body = opts.body
+    local current_headers = copy_headers(opts.headers)
 
-    -- sink.file closes file_handle automatically when dest_path is set.
-    if not code then
+    for hop = 0, MAX_REDIRECTS do
+        local sink_table = {}
+        local file_handle
+        local sink
         if opts.dest_path then
-            Fs.remove(opts.dest_path)
+            file_handle = io.open(opts.dest_path, "wb")
+            if not file_handle then
+                reset_timeout()
+                return nil, "cannot open " .. opts.dest_path
+            end
+            sink = ltn12.sink.file(file_handle)
+        else
+            sink = ltn12.sink.table(sink_table)
         end
-        return nil, status or headers or "network request failed"
+
+        local req_headers = copy_headers(current_headers)
+        local request = {
+            url = current_url,
+            method = current_method,
+            headers = req_headers,
+            sink = sink,
+            -- LuaSec rejects a truthy `redirect`, but when it is omitted LuaSocket
+            -- follows GET redirects itself and forwards Authorization to any host.
+            maxredirects = 0,
+        }
+        if current_body then
+            request.source = ltn12.source.string(current_body)
+            req_headers["Content-Length"] = tostring(#current_body)
+        end
+
+        local ok, code, headers, status = https.request(request)
+        if not ok then
+            if file_handle then
+                pcall(function()
+                    file_handle:close()
+                end)
+            end
+            if opts.dest_path then
+                Fs.remove(opts.dest_path)
+            end
+            reset_timeout()
+            return nil, tostring(code or "network request failed")
+        end
+
+        local num_code = tonumber(code) or code
+        local location = is_redirect_status(num_code) and get_header_ci(headers, "location") or nil
+        if location and location ~= "" then
+            if hop >= MAX_REDIRECTS then
+                if opts.dest_path then
+                    Fs.remove(opts.dest_path)
+                end
+                reset_timeout()
+                return nil, "too many redirects"
+            end
+
+            local next_url = resolve_redirect_url(current_url, location)
+            if not next_url then
+                if opts.dest_path then
+                    Fs.remove(opts.dest_path)
+                end
+                reset_timeout()
+                return nil, "invalid redirect location"
+            end
+
+            local _, prev_authority = parse_url_origin(current_url)
+            local _, next_authority = parse_url_origin(next_url)
+            if prev_authority ~= next_authority then
+                delete_header_ci(current_headers, "authorization")
+            end
+
+            if num_code == 301 or num_code == 302 or num_code == 303 then
+                if current_method ~= "GET" and current_method ~= "HEAD" then
+                    current_method = "GET"
+                end
+                current_body = nil
+                delete_header_ci(current_headers, "content-length")
+                delete_header_ci(current_headers, "content-type")
+            end
+
+            current_url = next_url
+        else
+            reset_timeout()
+            local body = opts.dest_path and "" or table.concat(sink_table)
+            return num_code, body, headers, status
+        end
     end
 
-    local body = opts.dest_path and "" or table.concat(sink_table)
-    return tonumber(code) or code, body, headers, status
+    if opts.dest_path then
+        Fs.remove(opts.dest_path)
+    end
+    reset_timeout()
+    return nil, "too many redirects"
 end
 
 GitHubAPI.default_http_request = default_http_request
