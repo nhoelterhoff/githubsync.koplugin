@@ -101,6 +101,53 @@ If the e-reader is not connected yet, give the user the exact target paths for t
 3. On the device, open **Tools → GitHub Sync → Test connection** to confirm the token and repository.
 4. Run **Tools → GitHub Sync → Sync now** to verify the first sync.
 
+## Convert articles & documents to EPUB (`scripts/to_epub.py`)
+
+This skill bundles a standalone EPUB 3 converter at `scripts/to_epub.py` so you can turn web articles, newsletters, HTML, Markdown, or plain text into clean e-ink EPUBs and drop them straight into `epubs/` in the user's reading repo — both during initial setup (to seed a first book) and for ongoing reading pipelines.
+
+Install its Python dependencies once:
+
+```sh
+pip install -r scripts/requirements.txt
+```
+
+### Direct conversion (`convert`)
+
+Convert one or more web URLs or local files (`.html`, `.htm`, `.md`, `.txt`, or existing `.epub` passthrough) directly into the reading repo's `epubs/` directory:
+
+```sh
+python3 scripts/to_epub.py convert \
+  https://example.com/long-article \
+  ./notes.md \
+  ./newsletter.html \
+  --out /path/to/reading-repo/epubs
+```
+
+Then commit and push `epubs/` so KOReader picks them up on the next sync.
+
+### Automated / recurring reading pipelines (`state`, `prepare`, `record`)
+
+For recurring jobs (e.g., syncing bookmarks, RSS items, or newsletters without duplicates), use the stateful pipeline subcommands with `--state-file` (default `./sent.json`) and `--out-dir` (default `./out`):
+
+```sh
+# 1. Inspect previously delivered URLs and IDs for fast early-exit scanning
+python3 scripts/to_epub.py state --state-file ./sent.json
+
+# 2. Deduplicate a JSON manifest (items of kind "url", "content", or "epub") and build EPUBs
+python3 scripts/to_epub.py prepare \
+  --manifest ./manifest.json \
+  --state-file ./sent.json \
+  --out-dir /path/to/reading-repo/epubs
+
+# 3. After committing/pushing the generated EPUBs, record them idempotently
+python3 scripts/to_epub.py record \
+  --prepared /path/to/reading-repo/epubs/prepared.json \
+  --state-file ./sent.json \
+  --tz UTC
+```
+
+Remove `prepared.json` from `epubs/` (or write `--out-dir` to a staging directory and copy only `*.epub` into `epubs/`) so only `.epub` files are committed to the reading repo.
+
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |

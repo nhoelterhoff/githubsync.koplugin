@@ -2,3 +2,6 @@ dist/
 *.zip
 githubsync.koplugin/githubsync_config.lua
 .DS_Store
+__pycache__/
+*.pyc
+
