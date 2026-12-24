@@ -10,10 +10,10 @@ if not ok_bit then
     ok_bit, bit = pcall(require, "bit32")
 end
 
-local band, bor, bxor, bnot, rshift, lshift
+local band, bxor, bnot, rshift, lshift
 
 if ok_bit and bit then
-    band, bor, bxor, bnot = bit.band, bit.bor, bit.bxor, bit.bnot
+    band, bxor, bnot = bit.band, bit.bxor, bit.bnot
     rshift = bit.rshift
     lshift = bit.lshift
 else
@@ -30,20 +30,6 @@ else
         for _ = 1, 32 do
             local aa, bb = a % 2, b % 2
             if aa == 1 and bb == 1 then
-                res = res + bitv
-            end
-            a = (a - aa) / 2
-            b = (b - bb) / 2
-            bitv = bitv * 2
-        end
-        return res
-    end
-    local function bor2(a, b)
-        a, b = to_u32(a), to_u32(b)
-        local res, bitv = 0, 1
-        for _ = 1, 32 do
-            local aa, bb = a % 2, b % 2
-            if aa == 1 or bb == 1 then
                 res = res + bitv
             end
             a = (a - aa) / 2
@@ -70,13 +56,6 @@ else
         local res = select(1, ...)
         for i = 2, select("#", ...) do
             res = band2(res, select(i, ...))
-        end
-        return res
-    end
-    function bor(...)
-        local res = select(1, ...)
-        for i = 2, select("#", ...) do
-            res = bor2(res, select(i, ...))
         end
         return res
     end

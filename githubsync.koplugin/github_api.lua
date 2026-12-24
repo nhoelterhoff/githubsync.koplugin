@@ -96,11 +96,7 @@ local function default_http_request(opts)
         end)
     end
 
-    if file_handle then
-        -- sink.file closes the handle
-        file_handle = nil
-    end
-
+    -- sink.file closes file_handle automatically when dest_path is set.
     if not code then
         if opts.dest_path then
             Fs.remove(opts.dest_path)
@@ -196,6 +192,36 @@ function GitHubAPI:test_connection()
         private = data.private,
         default_branch = data.default_branch,
         permissions = data.permissions,
+    }
+end
+
+function GitHubAPI:get_latest_release()
+    local url = self:repo_url("/releases/latest")
+    local code, body = self:request({
+        url = url,
+        method = "GET",
+        headers = self:headers(),
+    })
+    if not code then
+        return nil, body
+    end
+    if code == 404 then
+        return nil, "no published release found", 404
+    end
+    if code ~= 200 then
+        return nil, self:error_message(code, body), code
+    end
+    local data, err = self:decode_json(body)
+    if not data then
+        return nil, err
+    end
+    if type(data.tag_name) ~= "string" or data.tag_name == "" then
+        return nil, "missing tag_name in release response"
+    end
+    return {
+        tag_name = data.tag_name,
+        name = data.name,
+        target_commitish = data.target_commitish,
     }
 end
 
@@ -301,15 +327,13 @@ function GitHubAPI:list_epubs()
                 end
             end
         end
-        if tree.truncated then
-            -- Fall through to a contents walk if the recursive tree was cut off.
-            files = {}
-        else
+        if not tree.truncated then
             table.sort(files, function(a, b)
                 return a.rel < b.rel
             end)
             return files
         end
+        -- Fall through to a contents walk if the recursive tree was cut off.
     elseif err then
         -- A truncated tree can fall back to a contents walk. Any other tree
         -- error is fatal so a failed listing can never trigger deletes.

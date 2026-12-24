@@ -299,7 +299,8 @@ function SyncEngine:archive_finished_book(rel, remote)
 
     -- c. Only then remove the book from epubs/.
     local remote_epub = remote and remote.path or remote_join(self.config.epubs_path, rel)
-    local deleted, derr = api:delete_file(remote_epub, "Remove archived book from epubs: " .. rel, remote and remote.sha)
+    local delete_msg = "Remove archived book from epubs: " .. rel
+    local deleted, derr = api:delete_file(remote_epub, delete_msg, remote and remote.sha)
     if not deleted then
         return nil, "remote epubs delete failed: " .. tostring(derr)
     end
@@ -329,8 +330,7 @@ function SyncEngine:delete_managed_book(rel)
     return self:remove_local_book(rel)
 end
 
-function SyncEngine:sync(opts)
-    opts = opts or {}
+function SyncEngine:sync(_opts)
     local result = {
         downloaded = 0,
         archived = 0,

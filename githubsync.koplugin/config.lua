@@ -33,6 +33,7 @@ Config.DEFAULTS = {
     auto_sync = true,
     min_sync_interval_sec = 1800,
     auto_update = true,
+    update_channel = "releases",
     plugin_repo = "nhoelterhoff/githubsync.koplugin",
     plugin_branch = "main",
 }
@@ -149,6 +150,11 @@ function Config.normalize(raw, opts)
         cfg.min_sync_interval_sec = 0
     end
     cfg.auto_update = as_bool(raw.auto_update, cfg.auto_update)
+    local channel = as_string(raw.update_channel, cfg.update_channel):lower()
+    if channel ~= "releases" and channel ~= "main" then
+        channel = Config.DEFAULTS.update_channel
+    end
+    cfg.update_channel = channel
     cfg.plugin_repo = as_string(raw.plugin_repo, cfg.plugin_repo):gsub("^/+", ""):gsub("/+$", "")
     if cfg.plugin_repo == "" then
         cfg.plugin_repo = Config.DEFAULTS.plugin_repo

@@ -257,15 +257,8 @@ local function test_parser_and_highlights()
     good = assert_contains(name .. " legacy quote", legacy_md, "I sighed. What is it, mon ami?") and good
     good = assert_contains(name .. " legacy note", legacy_md, "A useful clue") and good
 
-    -- Lua 5.1 %q uses backslash + real newline.
-    local escaped = "return { [\"text\"] = \"line1\\\nline2\", [\"n\"] = 3 }"
-    -- The fixture above in this source file is an actual escaped newline because
-    -- we wrote \\\n in a Lua long-less string. Build it explicitly:
-    escaped = "return { [\"text\"] = \"line1\\\nline2\" }"
-    -- After Lua parsing of this test file, escaped contains backslash + n, not a newline.
-    -- Also test the dump.lua form with a real newline after backslash:
-    local dump_form = "return { [\"text\"] = \"line1\\\nline2\" }"
-    dump_form = "return { [\"text\"] = \"line1\\" .. "\n" .. "line2\" }"
+    -- Test the dump.lua form with a real newline after backslash:
+    local dump_form = "return { [\"text\"] = \"line1\\" .. "\n" .. "line2\" }"
     local parsed_dump, derr = Parser.parse(dump_form)
     good = assert_true(name .. " dump newline parse", parsed_dump, derr) and good
     if parsed_dump then
@@ -330,7 +323,7 @@ local function test_github_api_and_diff()
     mock:put_local("epubs/nested/beta.epub", "EPUB-BETA-v1")
     mock:put_local("README.md", "not an epub")
 
-    local engine, cfg, download_dir = make_engine(tmp, mock)
+    local engine, _, download_dir = make_engine(tmp, mock)
     local info, terr = engine:test_connection()
     local good = true
     good = assert_true(name .. " connection", info, terr) and good
@@ -365,7 +358,7 @@ local function test_mirror_delete_safety()
     mock:put_local("epubs/keep.epub", "KEEP")
     mock:put_local("epubs/gone.epub", "GONE")
 
-    local engine, cfg, download_dir, settings_dir = make_engine(tmp, mock)
+    local engine, _, download_dir = make_engine(tmp, mock)
     local first = engine:sync()
     local good = true
     good = assert_true(name .. " initial sync", first.ok, first.last_error) and good
@@ -437,7 +430,7 @@ local function test_archive_on_read_happy_path()
     mock:put_local("epubs/reading.epub", "EPUB-READING")
     mock:put_local("epubs/fresh.epub", "EPUB-FRESH")
 
-    local engine, cfg, download_dir = make_engine(tmp, mock)
+    local engine, _, download_dir = make_engine(tmp, mock)
     local first = engine:sync()
     local good = true
     good = assert_true(name .. " initial sync", first.ok, first.last_error) and good
@@ -479,7 +472,7 @@ local function test_archive_on_read_percent_threshold()
     local tmp = tempdir()
     local mock = MockGitHub:new()
     mock:put_local("epubs/earthsea.epub", "EPUB-EARTHSEA")
-    local engine, cfg, download_dir = make_engine(tmp, mock)
+    local engine, _, download_dir = make_engine(tmp, mock)
     engine:sync()
     attach_sidecar(download_dir, "earthsea.epub", "metadata_finished_percent.lua")
     local result = engine:sync()
@@ -496,7 +489,7 @@ local function test_archive_upload_failure_rolls_back()
     local tmp = tempdir()
     local mock = MockGitHub:new()
     mock:put_local("epubs/done.epub", "EPUB-DONE")
-    local engine, cfg, download_dir = make_engine(tmp, mock)
+    local engine, _, download_dir = make_engine(tmp, mock)
     engine:sync()
     local epub, sdr = attach_sidecar(download_dir, "done.epub", "metadata_complete.lua")
     mock.fail_put_paths["archive/done.epub"] = true
@@ -521,7 +514,7 @@ local function test_archive_remote_delete_failure_rolls_back()
     local tmp = tempdir()
     local mock = MockGitHub:new()
     mock:put_local("epubs/done.epub", "EPUB-DONE")
-    local engine, cfg, download_dir = make_engine(tmp, mock)
+    local engine, _, download_dir = make_engine(tmp, mock)
     engine:sync()
     local epub, sdr = attach_sidecar(download_dir, "done.epub", "metadata_complete.lua")
     mock.fail_delete_paths["epubs/done.epub"] = true
@@ -546,7 +539,7 @@ local function test_archive_disabled_leaves_finished_books()
     local tmp = tempdir()
     local mock = MockGitHub:new()
     mock:put_local("epubs/done.epub", "EPUB-DONE")
-    local engine, cfg, download_dir = make_engine(tmp, mock, { archive_on_read = false })
+    local engine, _, download_dir = make_engine(tmp, mock, { archive_on_read = false })
     engine:sync()
     attach_sidecar(download_dir, "done.epub", "metadata_complete.lua")
     local result = engine:sync()
@@ -564,7 +557,7 @@ local function test_stats_backup()
     local tmp = tempdir()
     local mock = MockGitHub:new()
     mock:put_local("epubs/one.epub", "ONE")
-    local engine, cfg, download_dir, settings_dir = make_engine(tmp, mock)
+    local engine, _, _, settings_dir = make_engine(tmp, mock)
     local first = engine:sync()
     local good = true
     good = assert_eq(name .. " missing stats skipped", first.stats_backed_up, false) and good
@@ -622,6 +615,7 @@ local function setup_updater_env(tmp, mock, extra_cfg)
 
     local cfg = Config.normalize({
         auto_update = true,
+        update_channel = "main",
         plugin_repo = mock.owner .. "/" .. mock.repo,
         plugin_branch = mock.branch,
         token = "",
@@ -834,6 +828,77 @@ local function test_updater_auto_update_disabled()
     if good then ok(name) end
 end
 
+local function test_updater_releases_channel()
+    local name = "updater releases channel downloads latest tag and records version"
+    local tmp = tempdir()
+    local sha = "ffffffffffffffffffffffffffffffffffffffff"
+    local mock = MockGitHub:new({
+        owner = "nhoelterhoff",
+        repo = "githubsync.koplugin",
+        branch = "main",
+        commit_sha = sha,
+        latest_release = {
+            tag_name = "v0.2.0",
+            name = "v0.2.0",
+            target_commitish = "main",
+        },
+    })
+    populate_remote_plugin(mock, 6)
+    mock:put_local(
+        "githubsync.koplugin/_meta.lua",
+        "return { fullname = 'GitHub Sync', version = '0.2.0' }\n"
+    )
+    local updater, plugin_dir, state_path = setup_updater_env(tmp, mock, {
+        update_channel = "releases",
+    })
+
+    local res = updater:check_and_update()
+    local good = true
+    good = assert_true(name .. " ok", res.ok, res.error) and good
+    good = assert_eq(name .. " updated", res.updated, true) and good
+    good = assert_eq(name .. " version tag", res.version, "v0.2.0") and good
+    good = assert_eq(name .. " sha", res.sha, sha) and good
+    good = assert_eq(name .. " installed version", Updater.read_installed_version(plugin_dir), "0.2.0") and good
+
+    local saved = Json.decode(Fs.read(state_path))
+    good = assert_eq(name .. " state plugin_version", saved.plugin_version, "v0.2.0") and good
+    good = assert_eq(name .. " state plugin_commit_sha", saved.plugin_commit_sha, sha) and good
+
+    -- Subsequent check is a no-op.
+    local second = updater:check_and_update()
+    good = assert_true(name .. " second ok", second.ok) and good
+    good = assert_eq(name .. " second up_to_date", second.up_to_date, true) and good
+    good = assert_eq(name .. " second version", second.version, "v0.2.0") and good
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+local function test_updater_releases_channel_no_release_yet()
+    local name = "updater releases channel falls back cleanly when no release exists"
+    local tmp = tempdir()
+    local mock = MockGitHub:new({
+        owner = "nhoelterhoff",
+        repo = "githubsync.koplugin",
+        branch = "main",
+        latest_release = nil,
+    })
+    local updater, plugin_dir = setup_updater_env(tmp, mock, {
+        update_channel = "releases",
+    })
+
+    local res = updater:check_and_update({ force = true })
+    local good = true
+    good = assert_true(name .. " ok", res.ok, res.error) and good
+    good = assert_eq(name .. " not updated", res.updated, false) and good
+    good = assert_eq(name .. " up_to_date", res.up_to_date, true) and good
+    good = assert_eq(name .. " skipped", res.skipped, true) and good
+    good = assert_contains(name .. " local main untouched", Fs.read(Fs.join(plugin_dir, "main.lua")), "version = 1") and good
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
 -- Run
 test_config_defaults_and_override()
 test_config_plugin_fallback()
@@ -854,6 +919,8 @@ test_updater_downloads_swaps_and_preserves_config()
 test_updater_aborts_on_lua_syntax_error()
 test_updater_aborts_on_http_failure()
 test_updater_auto_update_disabled()
+test_updater_releases_channel()
+test_updater_releases_channel_no_release_yet()
 
 io.stdout:write(string.format("\n%d passed, %d failed\n", passed, failed))
 if failed > 0 then
