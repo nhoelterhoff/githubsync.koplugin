@@ -1,0 +1,533 @@
+--[[--
+GitHub REST client for listing, downloading, and uploading repository files.
+
+Uses KOReader's ssl.https + ltn12 when available. Tests inject a mock
+transport with the same request() signature.
+]]
+
+local Compat = require("compat")
+local Base64 = require("base64")
+local Fs = require("fsutil")
+
+local GitHubAPI = {}
+GitHubAPI.__index = GitHubAPI
+
+GitHubAPI.USER_AGENT = "githubsync.koplugin"
+GitHubAPI.API_ROOT = "https://api.github.com"
+GitHubAPI.MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+
+local function url_encode(str)
+    return (tostring(str):gsub("([^%w%-_%.~])", function(c)
+        return string.format("%%%02X", string.byte(c))
+    end))
+end
+
+local function encode_path(path)
+    local parts = {}
+    for part in tostring(path):gmatch("[^/]+") do
+        parts[#parts + 1] = url_encode(part)
+    end
+    return table.concat(parts, "/")
+end
+
+function GitHubAPI.encode_path(path)
+    return encode_path(path)
+end
+
+local function default_http_request(opts)
+    local https = Compat.try_require("ssl.https")
+    local ltn12 = Compat.try_require("ltn12")
+    local socket = Compat.try_require("socket")
+    local socketutil = Compat.try_require("socketutil")
+    if not https or not ltn12 then
+        return nil, "HTTPS libraries are not available"
+    end
+
+    if socketutil and socketutil.set_timeout then
+        local timeout = opts.timeout or 30
+        local maxtime = opts.maxtime or 120
+        pcall(function()
+            socketutil:set_timeout(timeout, maxtime)
+        end)
+    elseif https then
+        https.TIMEOUT = opts.timeout or 30
+    end
+
+    local sink_table = {}
+    local file_handle
+    local sink
+    if opts.dest_path then
+        file_handle = io.open(opts.dest_path, "wb")
+        if not file_handle then
+            return nil, "cannot open " .. opts.dest_path
+        end
+        sink = ltn12.sink.file(file_handle)
+    else
+        sink = ltn12.sink.table(sink_table)
+    end
+
+    local request = {
+        url = opts.url,
+        method = opts.method or "GET",
+        headers = opts.headers or {},
+        sink = sink,
+        redirect = true,
+    }
+    if opts.body then
+        request.source = ltn12.source.string(opts.body)
+        request.headers["Content-Length"] = tostring(#opts.body)
+    end
+
+    local code, headers, status
+    if socket and socket.skip then
+        code, headers, status = socket.skip(1, https.request(request))
+    else
+        local a, b, c = https.request(request)
+        if type(a) == "number" then
+            code, headers, status = a, b, c
+        else
+            code, headers, status = b, c, a
+        end
+    end
+
+    if socketutil and socketutil.reset_timeout then
+        pcall(function()
+            socketutil:reset_timeout()
+        end)
+    end
+
+    if file_handle then
+        -- sink.file closes the handle
+        file_handle = nil
+    end
+
+    if not code then
+        if opts.dest_path then
+            Fs.remove(opts.dest_path)
+        end
+        return nil, status or headers or "network request failed"
+    end
+
+    local body = opts.dest_path and "" or table.concat(sink_table)
+    return tonumber(code) or code, body, headers, status
+end
+
+function GitHubAPI:new(config, http_request)
+    local obj = {
+        config = config,
+        http_request = http_request or default_http_request,
+        json = Compat.json(),
+    }
+    return setmetatable(obj, self)
+end
+
+function GitHubAPI:headers(extra)
+    local headers = {
+        ["Accept"] = "application/vnd.github+json",
+        ["Authorization"] = "Bearer " .. (self.config.token or ""),
+        ["User-Agent"] = GitHubAPI.USER_AGENT,
+        ["X-GitHub-Api-Version"] = "2022-11-28",
+    }
+    if extra then
+        for k, v in pairs(extra) do
+            headers[k] = v
+        end
+    end
+    return headers
+end
+
+function GitHubAPI:repo_url(suffix)
+    return string.format(
+        "%s/repos/%s/%s%s",
+        GitHubAPI.API_ROOT,
+        url_encode(self.config.owner),
+        url_encode(self.config.repo),
+        suffix or ""
+    )
+end
+
+function GitHubAPI:request(opts)
+    local code, body, headers, status = self.http_request(opts)
+    if not code then
+        return nil, body or status or "request failed"
+    end
+    return code, body, headers, status
+end
+
+function GitHubAPI:decode_json(body)
+    if not body or body == "" then
+        return nil, "empty response"
+    end
+    local data, err = self.json.decode(body)
+    if not data then
+        return nil, err or "invalid JSON"
+    end
+    return data
+end
+
+function GitHubAPI:error_message(code, body)
+    local data = body and self.json.decode(body)
+    if type(data) == "table" and data.message then
+        return string.format("GitHub HTTP %s: %s", tostring(code), data.message)
+    end
+    return string.format("GitHub HTTP %s", tostring(code))
+end
+
+function GitHubAPI:test_connection()
+    local code, body = self:request({
+        url = self:repo_url(""),
+        method = "GET",
+        headers = self:headers(),
+    })
+    if not code then
+        return nil, body
+    end
+    if code ~= 200 then
+        return nil, self:error_message(code, body)
+    end
+    local data, err = self:decode_json(body)
+    if not data then
+        return nil, err
+    end
+    return {
+        full_name = data.full_name,
+        private = data.private,
+        default_branch = data.default_branch,
+        permissions = data.permissions,
+    }
+end
+
+function GitHubAPI:get_tree()
+    local url = self:repo_url("/git/trees/" .. url_encode(self.config.branch) .. "?recursive=1")
+    local code, body = self:request({
+        url = url,
+        method = "GET",
+        headers = self:headers(),
+    })
+    if not code then
+        return nil, body
+    end
+    if code ~= 200 then
+        return nil, self:error_message(code, body)
+    end
+    local data, err = self:decode_json(body)
+    if not data then
+        return nil, err
+    end
+    return data
+end
+
+function GitHubAPI:list_contents(path)
+    local encoded = path and path ~= "" and ("/" .. encode_path(path)) or ""
+    local url = self:repo_url("/contents" .. encoded .. "?ref=" .. url_encode(self.config.branch))
+    local code, body = self:request({
+        url = url,
+        method = "GET",
+        headers = self:headers(),
+    })
+    if not code then
+        return nil, body
+    end
+    if code == 404 then
+        return {}
+    end
+    if code ~= 200 then
+        return nil, self:error_message(code, body)
+    end
+    local data, err = self:decode_json(body)
+    if not data then
+        return nil, err
+    end
+    if data.type == "file" then
+        return { data }
+    end
+    return data
+end
+
+local function is_epub(path)
+    return path:lower():match("%.epub$") ~= nil
+end
+
+function GitHubAPI:list_epubs()
+    local prefix = self.config.epubs_path or "epubs"
+    local tree, err = self:get_tree()
+    local files = {}
+
+    if tree and type(tree.tree) == "table" then
+        for i = 1, #tree.tree do
+            local entry = tree.tree[i]
+            if entry.type == "blob" and type(entry.path) == "string" then
+                local path = entry.path
+                local rel
+                if path == prefix then
+                    rel = nil
+                elseif path:sub(1, #prefix + 1) == prefix .. "/" then
+                    rel = path:sub(#prefix + 2)
+                end
+                if rel and is_epub(rel) then
+                    files[#files + 1] = {
+                        path = path,
+                        rel = rel,
+                        sha = entry.sha,
+                        size = entry.size,
+                    }
+                end
+            end
+        end
+        if tree.truncated then
+            -- Fall through to a contents walk if the recursive tree was cut off.
+            files = {}
+        else
+            table.sort(files, function(a, b)
+                return a.rel < b.rel
+            end)
+            return files
+        end
+    elseif err then
+        -- A truncated tree can fall back to a contents walk. Any other tree
+        -- error is fatal so a failed listing can never trigger deletes.
+        if not tostring(err):find("404") and not (tree and tree.truncated) then
+            return nil, err
+        end
+    end
+
+    local walked, walk_err = self:walk_epubs(prefix, "")
+    if not walked then
+        return nil, walk_err or err or "unable to list EPUB files"
+    end
+    return walked
+end
+
+function GitHubAPI:walk_epubs(remote_dir, rel_dir)
+    local listing, err = self:list_contents(remote_dir)
+    if not listing then
+        return nil, err
+    end
+    local files = {}
+    for i = 1, #listing do
+        local entry = listing[i]
+        local name = entry.name
+        local rel = rel_dir ~= "" and (rel_dir .. "/" .. name) or name
+        if entry.type == "dir" then
+            local nested, nerr = self:walk_epubs(entry.path, rel)
+            if not nested then
+                return nil, nerr
+            end
+            for j = 1, #nested do
+                files[#files + 1] = nested[j]
+            end
+        elseif entry.type == "file" and is_epub(name) then
+            files[#files + 1] = {
+                path = entry.path,
+                rel = rel,
+                sha = entry.sha,
+                size = entry.size,
+            }
+        end
+    end
+    table.sort(files, function(a, b)
+        return a.rel < b.rel
+    end)
+    return files
+end
+
+function GitHubAPI:download_file(remote_path, dest_path)
+    local parent = Fs.dirname(dest_path)
+    local ok, err = Fs.mkdir_p(parent)
+    if not ok then
+        return nil, err
+    end
+    local tmp = dest_path .. ".githubsync.tmp"
+    Fs.remove(tmp)
+    local url = self:repo_url("/contents/" .. encode_path(remote_path) .. "?ref=" .. url_encode(self.config.branch))
+    local code, body = self:request({
+        url = url,
+        method = "GET",
+        headers = self:headers({
+            ["Accept"] = "application/vnd.github.raw",
+        }),
+        dest_path = tmp,
+        timeout = 30,
+        maxtime = 300,
+    })
+    if not code then
+        Fs.remove(tmp)
+        return nil, body
+    end
+    if code ~= 200 then
+        local err_body = body
+        if (not err_body or err_body == "") and Fs.is_file(tmp) then
+            err_body = Fs.read(tmp)
+        end
+        Fs.remove(tmp)
+        return nil, self:error_message(code, err_body)
+    end
+    if not Fs.is_file(tmp) then
+        -- Mock transports may return the bytes in `body` instead of writing dest_path.
+        if type(body) == "string" and body ~= "" then
+            local wok, werr = Fs.write(tmp, body)
+            if not wok then
+                return nil, werr
+            end
+        else
+            return nil, "download produced no file"
+        end
+    end
+    local moved, merr = Fs.atomic_write_file_from(tmp, dest_path)
+    if not moved then
+        Fs.remove(tmp)
+        return nil, merr
+    end
+    return true
+end
+
+function GitHubAPI:get_file_meta(remote_path)
+    local url = self:repo_url("/contents/" .. encode_path(remote_path) .. "?ref=" .. url_encode(self.config.branch))
+    local code, body = self:request({
+        url = url,
+        method = "GET",
+        headers = self:headers({
+            ["Accept"] = "application/vnd.github.object+json",
+        }),
+    })
+    if not code then
+        return nil, body
+    end
+    if code == 404 then
+        return nil
+    end
+    if code ~= 200 then
+        return nil, self:error_message(code, body)
+    end
+    local data, err = self:decode_json(body)
+    if not data then
+        return nil, err
+    end
+    return data
+end
+
+function GitHubAPI:put_file(remote_path, content, message, sha)
+    if type(content) ~= "string" then
+        return nil, "content must be a string"
+    end
+    if #content > GitHubAPI.MAX_UPLOAD_BYTES then
+        return nil, "file exceeds GitHub's 100 MB upload limit"
+    end
+    if not sha then
+        local meta = self:get_file_meta(remote_path)
+        if type(meta) == "table" and meta.sha then
+            sha = meta.sha
+        end
+    end
+    local payload = {
+        message = message or ("Update " .. remote_path),
+        content = Base64.encode(content),
+        branch = self.config.branch,
+    }
+    if sha then
+        payload.sha = sha
+    end
+    local body, enc_err = self.json.encode(payload)
+    if not body then
+        return nil, enc_err
+    end
+    local url = self:repo_url("/contents/" .. encode_path(remote_path))
+    local function send(current_sha)
+        if current_sha then
+            payload.sha = current_sha
+            body = self.json.encode(payload)
+        end
+        return self:request({
+            url = url,
+            method = "PUT",
+            headers = self:headers({
+                ["Content-Type"] = "application/json",
+            }),
+            body = body,
+        })
+    end
+    local code, resp = send(sha)
+    if not code then
+        return nil, resp
+    end
+    if code == 409 then
+        local meta = self:get_file_meta(remote_path)
+        local retry_sha = type(meta) == "table" and meta.sha or nil
+        code, resp = send(retry_sha)
+        if not code then
+            return nil, resp
+        end
+    end
+    if code ~= 200 and code ~= 201 then
+        return nil, self:error_message(code, resp)
+    end
+    local data = self.json.decode(resp)
+    return data or true
+end
+
+function GitHubAPI:put_text(remote_path, text, message)
+    return self:put_file(remote_path, text, message)
+end
+
+function GitHubAPI:delete_file(remote_path, message, sha)
+    if not sha then
+        local meta, err = self:get_file_meta(remote_path)
+        if err then
+            return nil, err
+        end
+        if not meta then
+            -- Already gone: treat as success so a retry can finish cleanup.
+            return true
+        end
+        sha = meta.sha
+    end
+    local payload = {
+        message = message or ("Delete " .. remote_path),
+        sha = sha,
+        branch = self.config.branch,
+    }
+    local body, enc_err = self.json.encode(payload)
+    if not body then
+        return nil, enc_err
+    end
+    local url = self:repo_url("/contents/" .. encode_path(remote_path))
+    local code, resp = self:request({
+        url = url,
+        method = "DELETE",
+        headers = self:headers({
+            ["Content-Type"] = "application/json",
+        }),
+        body = body,
+    })
+    if not code then
+        return nil, resp
+    end
+    if code == 409 then
+        local meta = self:get_file_meta(remote_path)
+        if not meta then
+            return true
+        end
+        payload.sha = meta.sha
+        body = self.json.encode(payload)
+        code, resp = self:request({
+            url = url,
+            method = "DELETE",
+            headers = self:headers({
+                ["Content-Type"] = "application/json",
+            }),
+            body = body,
+        })
+        if not code then
+            return nil, resp
+        end
+    end
+    if code == 404 then
+        return true
+    end
+    if code ~= 200 then
+        return nil, self:error_message(code, resp)
+    end
+    return true
+end
+
+return GitHubAPI

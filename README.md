@@ -1,1 +1,143 @@
-# githubsync.koplugin
+# GitHub Sync for KOReader
+
+Sync EPUBs and reading metadata with a GitHub repository you own. No self-hosted server is required: the plugin talks to the GitHub API from the reader.
+
+It is meant to be reused. Point it at your own private or public repo, drop books into `epubs/`, and let KOReader keep a local folder in sync.
+
+## What it does
+
+- Downloads new or changed `.epub` files from your repository into a local folder.
+- Skips files whose Git blob SHA has not changed.
+- Backs up highlights, bookmarks, and progress as Markdown plus the raw KOReader sidecar.
+- Uploads `statistics.sqlite3` when reading stats change.
+- Archives finished books from `epubs/` to `archive/` instead of deleting them.
+- Optionally mirrors remote removals: if a book disappears from `epubs/`, the local copy is removed only after its highlights are backed up.
+
+Unread and in-progress books stay on the device for as long as they remain in `epubs/` on GitHub.
+
+## 3-step setup
+
+1. **Create a repository and token**
+   - Create a GitHub repository, private if the books should stay private.
+   - Create a [fine-grained personal access token](https://github.com/settings/personal-access-tokens) limited to that repository.
+   - Grant **Contents: Read and write**.
+   - Create these folders in the repo, or let the plugin create files as it syncs:
+
+     ```
+     epubs/         books you want on the reader
+     archive/       finished books moved off the active shelf
+     highlights/    Markdown exports
+     metadata/      raw KOReader sidecar backups
+     stats/         statistics.sqlite3
+     ```
+
+2. **Edit the config on a computer**
+   - Copy `config.example.lua` to `githubsync_config.lua`.
+   - Fill in `owner`, `repo`, and `token`.
+   - Do not type the token on the e-reader keyboard.
+
+3. **Copy the plugin and config to the device**
+   - Copy `githubsync.koplugin/` into KOReader's `plugins` folder.
+   - Copy `githubsync_config.lua` into KOReader's `settings` folder (preferred) or into the plugin folder.
+   - Restart KOReader. Open **Tools → GitHub Sync**.
+
+## Install paths
+
+| Device | Plugin folder | Settings folder |
+| --- | --- | --- |
+| Kindle | `/mnt/us/koreader/plugins/` | `/mnt/us/koreader/settings/` |
+| Kobo | `/mnt/onboard/.adds/koreader/plugins/` | `/mnt/onboard/.adds/koreader/settings/` |
+| PocketBook | `/mnt/ext1/applications/koreader/plugins/` | `/mnt/ext1/applications/koreader/settings/` |
+| Android | `koreader/plugins/` in internal storage | `koreader/settings/` |
+
+Default download folders:
+
+| Device | Default `download_dir` |
+| --- | --- |
+| Kindle | `/mnt/us/documents/Daily` |
+| Kobo | `/mnt/onboard/Daily` |
+| PocketBook | `/mnt/ext1/Books/Daily` |
+| Android | `/sdcard/Books/Daily` |
+
+Override `download_dir` in the config file or from **Tools → GitHub Sync → Settings → Set download folder**.
+
+## Repository layout and the archive workflow
+
+Put new books in `epubs/`. The plugin mirrors that folder onto the device.
+
+When you finish a book, KOReader writes that fact into the book's `.sdr/metadata.epub.lua` sidecar:
+
+- `summary.status == "complete"`, or
+- `percent_finished >= archive_percent_threshold` (default `0.95`)
+
+On the next sync, if `archive_on_read` is enabled (the default), the plugin:
+
+1. Uploads the Markdown highlight export to `highlights/` and the raw sidecar to `metadata/`.
+2. Copies the EPUB to `archive/<filename>` on GitHub.
+3. Deletes `epubs/<filename>` on GitHub only after both backups succeed.
+4. Removes the local EPUB and its `.sdr` folder only after the remote delete succeeds.
+
+If any of those steps fails, that book is left untouched so nothing is lost. The next successful sync retries the archive.
+
+`mirror_delete` (default `true`) covers the other direction: if a file is already gone from `epubs/` — archived by another device, or moved by hand — the plugin backs up local highlights and metadata, then removes the local copy.
+
+To keep a finished book on the reader, set `archive_on_read = false` or turn off **Archive finished books** in the Settings menu.
+
+## Menu
+
+**Tools → GitHub Sync**
+
+- **Sync now** — manual sync with a short summary
+- **Test connection** — checks the token and repository
+- **Settings** — auto-sync, archive finished books, mirror-delete, highlight backup, stats backup, download folder, reload config
+- **Last sync status** — timestamp, result, and last error
+
+Automatic sync runs on Wi-Fi connect, resume, and book close, at most once per `min_sync_interval_sec` (default 1800). If the device is offline, automatic sync skips quietly and waits for Wi-Fi. It does not open the "Connecting to Wi-Fi" dialog.
+
+## Configuration
+
+`githubsync_config.lua` is loaded from the settings folder first, then from the plugin folder. See `config.example.lua` for every field.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `owner` / `repo` / `branch` | | GitHub repository (`branch` defaults to `main`) |
+| `token` | | Fine-grained PAT with Contents read/write |
+| `epubs_path` | `epubs` | Active library on GitHub |
+| `archive_path` | `archive` | Destination for finished books |
+| `highlights_path` | `highlights` | Markdown highlight exports |
+| `metadata_path` | `metadata` | Raw sidecar backups |
+| `stats_path` | `stats` | Reading statistics |
+| `download_dir` | platform default | Local folder for synced EPUBs |
+| `archive_on_read` | `true` | Move finished books to `archive/` |
+| `archive_percent_threshold` | `0.95` | Progress that counts as finished |
+| `mirror_delete` | `true` | Drop local copies removed from `epubs/` |
+| `sync_highlights` | `true` | Upload highlights and metadata |
+| `sync_stats` | `true` | Upload `statistics.sqlite3` |
+| `auto_sync` | `true` | Sync on network, resume, and close |
+| `min_sync_interval_sec` | `1800` | Debounce for automatic sync |
+
+## Development
+
+```sh
+lua tests/run.lua
+# or
+luajit tests/run.lua
+
+sh scripts/package.sh
+```
+
+The zip is written to `dist/githubsync.koplugin.zip` with `githubsync.koplugin/` at the root.
+
+## Troubleshooting
+
+- **Plugin missing from the menu.** Confirm the folder is named `githubsync.koplugin` and contains `_meta.lua`. Restart KOReader fully.
+- **Not configured.** The token, owner, or repo is still the example placeholder. Edit `githubsync_config.lua` on a computer and use **Reload config file**.
+- **Test connection fails.** Check the token, repository name, and that the token can read Contents. Fine-grained tokens must include the target repository.
+- **Books do not download.** Confirm the files are `.epub` and live under `epubs_path` on the configured branch.
+- **A finished book is still on the device.** Open the book once so KOReader writes `percent_finished` or mark it complete. Then sync again. Check **Last sync status** for an archive error.
+- **A book vanished locally.** If it left `epubs/` on GitHub, `mirror_delete` removes the local copy after backing up highlights. Look in `archive/`, `highlights/`, and `metadata/`.
+- **Stats were skipped.** `statistics.sqlite3` is uploaded only when it exists and is under GitHub's 100 MB file limit.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
