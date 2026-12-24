@@ -87,7 +87,8 @@ end
 
 function Base64.encode(data)
     if ok_mime and mime and mime.b64 then
-        return (mime.b64(data or ""))
+        -- mime.b64("") returns nil rather than an empty string.
+        return (mime.b64(data or "")) or ""
     end
     return fallback_encode(data)
 end
