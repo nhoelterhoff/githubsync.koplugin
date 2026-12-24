@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.2.1] - 2026-12-24
 
+### Added
+
+- Standalone EPUB 3 converter (`scripts/to_epub.py`) bundled in the `install-githubsync` skill for converting web articles, HTML, Markdown, and text, with optional deduplicated reading pipelines.
+
 ### Fixed
 
 - Remove unsupported `redirect = true` option from `ssl.https.request` in `github_api.lua`, which caused LuaSec on KOReader to reject every HTTPS request (`redirect not supported`) during Device Flow sign-in, GitHub API calls, and self-updates.
