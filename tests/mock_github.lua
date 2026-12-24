@@ -15,8 +15,12 @@ function MockGitHub:new(opts)
         owner = opts.owner or "reader",
         repo = opts.repo or "library",
         branch = opts.branch or "main",
+        commit_sha = opts.commit_sha or "1111111111111111111111111111111111111111",
         files = {},
+        fail_commit = false,
         fail_list = false,
+        fail_download = false,
+        fail_download_paths = {},
         fail_put = false,
         fail_delete = false,
         fail_put_paths = {},
@@ -46,6 +50,7 @@ function MockGitHub:request(opts)
     self.requests[#self.requests + 1] = {
         method = opts.method or "GET",
         url = opts.url,
+        headers = opts.headers,
     }
     local method = opts.method or "GET"
     local url = opts.url or ""
@@ -56,6 +61,16 @@ function MockGitHub:request(opts)
             private = true,
             default_branch = self.branch,
             permissions = { pull = true, push = true },
+        })
+    end
+
+    if url:find("/commits/", 1, true) and method == "GET" then
+        if self.fail_commit then
+            return 500, Json.encode({ message = "commit lookup failed" })
+        end
+        return json_response(200, {
+            sha = self.commit_sha,
+            commit = { tree = { sha = "tree" } },
         })
     end
 
@@ -85,6 +100,9 @@ function MockGitHub:request(opts)
     end
 
     if contents_path and method == "GET" then
+        if self.fail_download or self.fail_download_paths[contents_path] then
+            return 500, Json.encode({ message = "download failed" })
+        end
         local file = self.files[contents_path]
         local accept = opts.headers and (opts.headers["Accept"] or opts.headers["accept"]) or ""
         if not file then

@@ -12,6 +12,7 @@ It is meant to be reused. Point it at your own private or public repo, drop book
 - Uploads `statistics.sqlite3` when reading stats change.
 - Archives finished books from `epubs/` to `archive/` instead of deleting them.
 - Optionally mirrors remote removals: if a book disappears from `epubs/`, the local copy is removed only after its highlights are backed up.
+- Automatically updates the plugin from GitHub on sync, validating every `.lua` file with `loadfile()` before swapping files and never touching `githubsync_config.lua`.
 
 Unread and in-progress books stay on the device for as long as they remain in `epubs/` on GitHub.
 
@@ -89,8 +90,9 @@ To keep a finished book on the reader, set `archive_on_read = false` or turn off
 
 - **Sync now** — manual sync with a short summary
 - **Test connection** — checks the token and repository
-- **Settings** — auto-sync, archive finished books, mirror-delete, highlight backup, stats backup, download folder, reload config
-- **Last sync status** — timestamp, result, and last error
+- **Settings** — auto-sync, auto-update plugin, archive finished books, mirror-delete, highlight backup, stats backup, download folder, reload config
+- **Check for plugin update** — manually checks GitHub for a newer plugin version and prompts to restart KOReader after updating
+- **Last sync status** — timestamp, result, installed plugin commit, and last error
 
 Automatic sync runs on Wi-Fi connect, resume, and book close, at most once per `min_sync_interval_sec` (default 1800). If the device is offline, automatic sync skips quietly and waits for Wi-Fi. It does not open the "Connecting to Wi-Fi" dialog.
 
@@ -115,6 +117,23 @@ Automatic sync runs on Wi-Fi connect, resume, and book close, at most once per `
 | `sync_stats` | `true` | Upload `statistics.sqlite3` |
 | `auto_sync` | `true` | Sync on network, resume, and close |
 | `min_sync_interval_sec` | `1800` | Debounce for automatic sync |
+| `auto_update` | `true` | Check for plugin updates automatically during sync |
+| `plugin_repo` | `nhoelterhoff/githubsync.koplugin` | GitHub repository (`owner/repo`) used for plugin self-updates |
+| `plugin_branch` | `main` | Branch used for plugin self-updates |
+
+## Automatic plugin updates
+
+When `auto_update = true` (the default), the plugin checks `plugin_branch` on `plugin_repo` during sync (and on demand via **Tools → GitHub Sync → Check for plugin update**).
+
+1. Fetches the latest commit SHA for `plugin_branch` (works unauthenticated for public repos, or uses your token if configured).
+2. Compares it with `plugin_commit_sha` in `githubsync_state.json`. If unchanged, it returns immediately.
+3. Downloads all files under `githubsync.koplugin/` at that commit into a temporary staging directory, skipping `githubsync_config.lua`.
+4. Validates every `.lua` file with `loadfile()` so a syntax error can never brick KOReader.
+5. Swaps the validated files into place, records `plugin_commit_sha`, and prompts to restart KOReader.
+
+If any download or syntax check fails, the staging directory is removed and your existing plugin files remain untouched. `githubsync_config.lua` is never overwritten or deleted.
+
+For first-time installation, grab the latest `githubsync.koplugin.zip` from the rolling `latest` GitHub Release.
 
 ## Development
 

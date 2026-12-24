@@ -21,6 +21,7 @@ local T = require("ffi/util").template
 -- Plugin directory is on package.path while this file is loading.
 local Config = require("config")
 local SyncEngine = require("sync_engine")
+local Updater = require("updater")
 local Fs = require("fsutil")
 
 local GitHubSync = WidgetContainer:extend{
@@ -43,11 +44,14 @@ function GitHubSync:init()
     self.settings = LuaSettings:open(self.settings_file)
     self.ui.menu:registerToMainMenu(self)
     self.syncing = false
+    self.updating = false
+    self.update_applied_sha = nil
 end
 
 function GitHubSync:getOverrides()
     return {
         auto_sync = self.settings:readSetting("auto_sync"),
+        auto_update = self.settings:readSetting("auto_update"),
         mirror_delete = self.settings:readSetting("mirror_delete"),
         archive_on_read = self.settings:readSetting("archive_on_read"),
         sync_highlights = self.settings:readSetting("sync_highlights"),
@@ -191,7 +195,125 @@ function GitHubSync:runSync(opts)
     if opts.manual then
         self:showToast(result.summary)
     end
+    if engine.config.auto_update then
+        safe_call(self.checkForPluginUpdate, self, { manual = false })
+    end
     return result
+end
+
+function GitHubSync:makeUpdater()
+    local cfg, err = self:loadConfig()
+    if not cfg then
+        return nil, err
+    end
+    return Updater:new{
+        config = cfg,
+        plugin_dir = self.path,
+        state_path = self.state_path,
+    }
+end
+
+function GitHubSync:promptRestart(sha)
+    local short_sha = sha and sha:sub(1, 7) or ""
+    local text
+    if short_sha ~= "" then
+        text = T(_("GitHub Sync was updated to %1.\n\nRestart KOReader now to apply the update?"), short_sha)
+    else
+        text = _("GitHub Sync was updated.\n\nRestart KOReader now to apply the update?")
+    end
+    if UIManager.askForRestart then
+        local ok, err = pcall(function()
+            UIManager:askForRestart(text)
+        end)
+        if ok then
+            return
+        end
+        logger.warn("GitHub Sync: askForRestart failed:", err)
+    end
+    self:showInfo(text)
+end
+
+function GitHubSync:checkForPluginUpdate(opts)
+    opts = opts or {}
+    if self.updating then
+        if opts.manual then
+            self:showToast(_("Plugin update check is already running"))
+        end
+        return
+    end
+    if self.update_applied_sha then
+        if opts.manual then
+            self:promptRestart(self.update_applied_sha)
+        end
+        return
+    end
+
+    local updater, err = self:makeUpdater()
+    if not updater then
+        if opts.manual then
+            self:showInfo(T(_("Could not load configuration:\n%1"), tostring(err)))
+        else
+            logger.warn("GitHub Sync: updater config error", err)
+        end
+        return
+    end
+
+    if not opts.manual and not updater.config.auto_update then
+        return
+    end
+
+    self.updating = true
+    if opts.manual then
+        self:showToast(_("Checking for GitHub Sync updates…"))
+    end
+    local min_interval = opts.manual and 0 or (updater.config.min_sync_interval_sec or 1800)
+    local res = updater:check_and_update({
+        force = opts.manual and true or false,
+        min_interval = min_interval,
+    })
+    self.updating = false
+
+    if not res then
+        return
+    end
+    if res.updated then
+        self.update_applied_sha = res.sha
+        logger.info("GitHub Sync: updated plugin to", res.sha)
+        self:promptRestart(res.sha)
+        return res
+    end
+    if res.skipped then
+        return res
+    end
+    if not res.ok then
+        logger.warn("GitHub Sync: plugin update failed:", res.error)
+        if opts.manual then
+            self:showInfo(T(_("Plugin update failed:\n%1"), tostring(res.error or "unknown error")))
+        end
+        return res
+    end
+    if res.up_to_date and opts.manual then
+        local short_sha = res.sha and res.sha:sub(1, 7) or "unknown"
+        self:showInfo(T(_("GitHub Sync is already up to date (%1)."), short_sha))
+    end
+    return res
+end
+
+function GitHubSync:onCheckForUpdate()
+    local function start()
+        local ok, err = pcall(self.checkForPluginUpdate, self, { manual = true })
+        if not ok then
+            logger.err("GitHub Sync update check crashed:", err)
+            self:showInfo(T(_("Plugin update failed:\n%1"), tostring(err)))
+        end
+    end
+    local ok, err = pcall(function()
+        NetworkMgr:runWhenOnline(start)
+    end)
+    if not ok then
+        logger.err("GitHub Sync:", err)
+        start()
+    end
 end
 
 function GitHubSync:maybeAutoSync(reason)
@@ -303,6 +425,9 @@ function GitHubSync:onLastSyncStatus()
     if cfg then
         text = text .. "\n\n" .. T(_("Config: %1"), cfg._source or "defaults")
         text = text .. "\n" .. T(_("Download folder: %1"), cfg.download_dir)
+    end
+    if state.plugin_commit_sha then
+        text = text .. "\n" .. T(_("Plugin version: %1"), tostring(state.plugin_commit_sha):sub(1, 7))
     end
     self:showInfo(text)
 end
@@ -428,6 +553,16 @@ function GitHubSync:addToMainMenu(menu_items)
                         end,
                     },
                     {
+                        text = _("Auto-update plugin"),
+                        checked_func = function()
+                            local cfg = self:loadConfig()
+                            return cfg and cfg.auto_update
+                        end,
+                        callback = function(touchmenu_instance)
+                            self:toggleOverride("auto_update", touchmenu_instance)
+                        end,
+                    },
+                    {
                         text = _("Archive finished books"),
                         checked_func = function()
                             local cfg = self:loadConfig()
@@ -490,6 +625,12 @@ function GitHubSync:addToMainMenu(menu_items)
                         end,
                     },
                 },
+            },
+            {
+                text = _("Check for plugin update"),
+                callback = function()
+                    self:onCheckForUpdate()
+                end,
             },
             {
                 text = _("Last sync status"),

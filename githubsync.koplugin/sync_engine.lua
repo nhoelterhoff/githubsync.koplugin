@@ -53,6 +53,8 @@ function SyncEngine:load_state()
         last_sync = nil,
         last_result = nil,
         last_error = nil,
+        plugin_commit_sha = nil,
+        last_update_check = nil,
     }
     if self.state_path and Fs.is_file(self.state_path) then
         local raw = Fs.read(self.state_path)
@@ -65,6 +67,8 @@ function SyncEngine:load_state()
                 state.last_sync = decoded.last_sync
                 state.last_result = decoded.last_result
                 state.last_error = decoded.last_error
+                state.plugin_commit_sha = decoded.plugin_commit_sha
+                state.last_update_check = decoded.last_update_check
             end
         end
     end

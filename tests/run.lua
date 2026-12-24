@@ -26,6 +26,7 @@ local Highlights = require("highlights")
 local Fs = require("fsutil")
 local GitHubAPI = require("github_api")
 local SyncEngine = require("sync_engine")
+local Updater = require("updater")
 local Json = require("json")
 local MockGitHub = require("mock_github")
 
@@ -129,14 +130,19 @@ return {
     good = assert_eq(name .. " archive_on_read default", cfg.archive_on_read, true) and good
     good = assert_eq(name .. " archive_path default", cfg.archive_path, "archive") and good
     good = assert_eq(name .. " archive threshold default", cfg.archive_percent_threshold, 0.95) and good
+    good = assert_eq(name .. " auto_update default", cfg.auto_update, true) and good
+    good = assert_eq(name .. " plugin_repo default", cfg.plugin_repo, "nhoelterhoff/githubsync.koplugin") and good
+    good = assert_eq(name .. " plugin_branch default", cfg.plugin_branch, "main") and good
 
     local overridden = Config.apply_overrides(cfg, {
         auto_sync = true,
+        auto_update = false,
         download_dir = "/tmp/custom-daily",
         mirror_delete = false,
         archive_on_read = false,
     })
     good = assert_eq(name .. " override auto_sync", overridden.auto_sync, true) and good
+    good = assert_eq(name .. " override auto_update", overridden.auto_update, false) and good
     good = assert_eq(name .. " override download_dir", overridden.download_dir, "/tmp/custom-daily") and good
     good = assert_eq(name .. " override mirror_delete", overridden.mirror_delete, false) and good
     good = assert_eq(name .. " override archive_on_read", overridden.archive_on_read, false) and good
@@ -599,6 +605,235 @@ local function test_json_roundtrip()
     if good then ok(name) end
 end
 
+-- ---------------------------------------------------------------------------
+-- Plugin self-updater
+-- ---------------------------------------------------------------------------
+
+local function setup_updater_env(tmp, mock, extra_cfg)
+    local plugin_dir = Fs.join(tmp, "githubsync.koplugin")
+    local settings_dir = Fs.join(tmp, "settings")
+    Fs.mkdir_p(plugin_dir)
+    Fs.mkdir_p(settings_dir)
+
+    write(Fs.join(plugin_dir, "_meta.lua"), "return { fullname = 'GitHub Sync v1' }\n")
+    write(Fs.join(plugin_dir, "main.lua"), "return { version = 1 }\n")
+    write(Fs.join(plugin_dir, "helper.lua"), "return { v = 1 }\n")
+    write(Fs.join(plugin_dir, "githubsync_config.lua"), "return { owner = 'me', repo = 'books', token = 'secret-keep-me' }\n")
+
+    local cfg = Config.normalize({
+        auto_update = true,
+        plugin_repo = mock.owner .. "/" .. mock.repo,
+        plugin_branch = mock.branch,
+        token = "",
+    })
+    if extra_cfg then
+        for k, v in pairs(extra_cfg) do
+            cfg[k] = v
+        end
+    end
+
+    local state_path = Fs.join(settings_dir, "githubsync_state.json")
+    local updater = Updater:new{
+        config = cfg,
+        plugin_dir = plugin_dir,
+        state_path = state_path,
+        http_request = function(opts)
+            return mock:request(opts)
+        end,
+    }
+    return updater, plugin_dir, state_path
+end
+
+local function populate_remote_plugin(mock, version_num)
+    mock:put_local("githubsync.koplugin/_meta.lua", "return { fullname = 'GitHub Sync v" .. version_num .. "' }\n")
+    mock:put_local("githubsync.koplugin/main.lua", "return { version = " .. version_num .. " }\n")
+    mock:put_local("githubsync.koplugin/helper.lua", "return { v = " .. version_num .. " }\n")
+    mock:put_local("README.md", "repo readme outside plugin dir\n")
+end
+
+local function test_updater_up_to_date_noop()
+    local name = "updater up-to-date check is a no-op"
+    local tmp = tempdir()
+    local sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    local mock = MockGitHub:new({
+        owner = "nhoelterhoff",
+        repo = "githubsync.koplugin",
+        branch = "main",
+        commit_sha = sha,
+    })
+    populate_remote_plugin(mock, 2)
+    local updater, plugin_dir, state_path = setup_updater_env(tmp, mock)
+
+    write(state_path, Json.encode({ plugin_commit_sha = sha, files = { ["a.epub"] = { sha = "x" } } }))
+
+    local res = updater:check_and_update()
+    local good = true
+    good = assert_true(name .. " ok", res.ok, res.error) and good
+    good = assert_eq(name .. " not updated", res.updated, false) and good
+    good = assert_eq(name .. " up_to_date", res.up_to_date, true) and good
+    good = assert_eq(name .. " sha", res.sha, sha) and good
+    good = assert_eq(name .. " only 1 HTTP request", #mock.requests, 1) and good
+    good = assert_eq(name .. " unauthenticated request omits Authorization", mock.requests[1].headers["Authorization"], nil) and good
+    good = assert_contains(name .. " local main untouched", Fs.read(Fs.join(plugin_dir, "main.lua")), "version = 1") and good
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+local function test_updater_downloads_swaps_and_preserves_config()
+    local name = "updater downloads and swaps files while preserving githubsync_config.lua"
+    local tmp = tempdir()
+    local sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    local mock = MockGitHub:new({
+        owner = "nhoelterhoff",
+        repo = "githubsync.koplugin",
+        branch = "main",
+        commit_sha = sha,
+    })
+    populate_remote_plugin(mock, 2)
+    -- Even if a remote githubsync_config.lua exists in the repo, it must never be installed.
+    mock:put_local("githubsync.koplugin/githubsync_config.lua", "return { token = 'OVERWRITTEN' }\n")
+
+    local updater, plugin_dir, state_path = setup_updater_env(tmp, mock)
+    write(state_path, Json.encode({
+        plugin_commit_sha = "1111111111111111111111111111111111111111",
+        files = { ["keep.epub"] = { sha = "abc" } },
+    }))
+
+    local res = updater:check_and_update()
+    local good = true
+    good = assert_true(name .. " ok", res.ok, res.error) and good
+    good = assert_eq(name .. " updated", res.updated, true) and good
+    good = assert_eq(name .. " sha recorded", res.sha, sha) and good
+    good = assert_eq(name .. " files_updated count", res.files_updated, 3) and good
+    good = assert_contains(name .. " main.lua updated", Fs.read(Fs.join(plugin_dir, "main.lua")), "version = 2") and good
+    good = assert_contains(name .. " helper.lua updated", Fs.read(Fs.join(plugin_dir, "helper.lua")), "v = 2") and good
+    good = assert_contains(name .. " _meta.lua updated", Fs.read(Fs.join(plugin_dir, "_meta.lua")), "v2") and good
+    good = assert_contains(name .. " githubsync_config.lua preserved", Fs.read(Fs.join(plugin_dir, "githubsync_config.lua")), "secret-keep-me") and good
+    good = assert_eq(name .. " staging dir cleaned up", Fs.exists(Fs.join(plugin_dir, Updater.STAGE_DIRNAME)), false) and good
+
+    local saved = Json.decode(Fs.read(state_path))
+    good = assert_eq(name .. " state plugin_commit_sha persisted", saved.plugin_commit_sha, sha) and good
+    good = assert_true(name .. " state files preserved", saved.files and saved.files["keep.epub"] and saved.files["keep.epub"].sha == "abc") and good
+
+    -- Subsequent check is now a no-op.
+    local req_before = #mock.requests
+    local second = updater:check_and_update()
+    good = assert_true(name .. " second check ok", second.ok) and good
+    good = assert_eq(name .. " second check up_to_date", second.up_to_date, true) and good
+    good = assert_eq(name .. " second check single request", #mock.requests - req_before, 1) and good
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+local function test_updater_aborts_on_lua_syntax_error()
+    local name = "updater aborts cleanly on loadfile() syntax failure"
+    local tmp = tempdir()
+    local old_sha = "1111111111111111111111111111111111111111"
+    local bad_sha = "cccccccccccccccccccccccccccccccccccccccc"
+    local mock = MockGitHub:new({
+        owner = "nhoelterhoff",
+        repo = "githubsync.koplugin",
+        branch = "main",
+        commit_sha = bad_sha,
+    })
+    populate_remote_plugin(mock, 3)
+    mock:put_local("githubsync.koplugin/helper.lua", "return { broken = ( }\n")
+
+    local updater, plugin_dir, state_path = setup_updater_env(tmp, mock)
+    write(state_path, Json.encode({ plugin_commit_sha = old_sha }))
+
+    local res = updater:check_and_update()
+    local good = true
+    good = assert_eq(name .. " ok is false", res.ok, false) and good
+    good = assert_eq(name .. " updated is false", res.updated, false) and good
+    good = assert_contains(name .. " error mentions syntax check", res.error, "syntax check failed") and good
+    good = assert_contains(name .. " main.lua untouched", Fs.read(Fs.join(plugin_dir, "main.lua")), "version = 1") and good
+    good = assert_contains(name .. " helper.lua untouched", Fs.read(Fs.join(plugin_dir, "helper.lua")), "v = 1") and good
+    good = assert_contains(name .. " config untouched", Fs.read(Fs.join(plugin_dir, "githubsync_config.lua")), "secret-keep-me") and good
+    good = assert_eq(name .. " staging dir cleaned up", Fs.exists(Fs.join(plugin_dir, Updater.STAGE_DIRNAME)), false) and good
+
+    local saved = Json.decode(Fs.read(state_path))
+    good = assert_eq(name .. " state sha unchanged", saved.plugin_commit_sha, old_sha) and good
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+local function test_updater_aborts_on_http_failure()
+    local name = "updater aborts cleanly on HTTP failure"
+    local tmp = tempdir()
+    local old_sha = "1111111111111111111111111111111111111111"
+    local new_sha = "dddddddddddddddddddddddddddddddddddddddd"
+    local mock = MockGitHub:new({
+        owner = "nhoelterhoff",
+        repo = "githubsync.koplugin",
+        branch = "main",
+        commit_sha = new_sha,
+    })
+    populate_remote_plugin(mock, 4)
+    local updater, plugin_dir, state_path = setup_updater_env(tmp, mock)
+    write(state_path, Json.encode({ plugin_commit_sha = old_sha }))
+
+    local good = true
+
+    -- 1. Commit SHA fetch failure
+    mock.fail_commit = true
+    local res1 = updater:check_and_update()
+    good = assert_eq(name .. " commit fail ok false", res1.ok, false) and good
+    good = assert_eq(name .. " commit fail updated false", res1.updated, false) and good
+    good = assert_contains(name .. " commit fail main untouched", Fs.read(Fs.join(plugin_dir, "main.lua")), "version = 1") and good
+    mock.fail_commit = false
+
+    -- 2. Partial download failure (main.lua fails after _meta.lua succeeds)
+    mock.fail_download_paths["githubsync.koplugin/main.lua"] = true
+    local res2 = updater:check_and_update()
+    good = assert_eq(name .. " download fail ok false", res2.ok, false) and good
+    good = assert_eq(name .. " download fail updated false", res2.updated, false) and good
+    good = assert_contains(name .. " download fail error", res2.error, "download failed") and good
+    good = assert_contains(name .. " _meta.lua untouched", Fs.read(Fs.join(plugin_dir, "_meta.lua")), "v1") and good
+    good = assert_contains(name .. " main.lua untouched", Fs.read(Fs.join(plugin_dir, "main.lua")), "version = 1") and good
+    good = assert_eq(name .. " staging dir cleaned up", Fs.exists(Fs.join(plugin_dir, Updater.STAGE_DIRNAME)), false) and good
+
+    local saved = Json.decode(Fs.read(state_path))
+    good = assert_eq(name .. " state sha unchanged", saved.plugin_commit_sha, old_sha) and good
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+local function test_updater_auto_update_disabled()
+    local name = "updater skips when auto_update is false and allows forced manual check"
+    local tmp = tempdir()
+    local new_sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    local mock = MockGitHub:new({
+        owner = "nhoelterhoff",
+        repo = "githubsync.koplugin",
+        branch = "main",
+        commit_sha = new_sha,
+    })
+    populate_remote_plugin(mock, 5)
+    local updater, plugin_dir = setup_updater_env(tmp, mock, { auto_update = false })
+
+    local good = true
+    local skipped = updater:check_and_update()
+    good = assert_true(name .. " skipped ok", skipped.ok) and good
+    good = assert_eq(name .. " skipped flag", skipped.skipped, true) and good
+    good = assert_eq(name .. " not updated", skipped.updated, false) and good
+    good = assert_eq(name .. " zero HTTP requests", #mock.requests, 0) and good
+    good = assert_contains(name .. " local main untouched", Fs.read(Fs.join(plugin_dir, "main.lua")), "version = 1") and good
+
+    -- Manual check (force = true) still runs when auto_update = false.
+    local forced = updater:check_and_update({ force = true })
+    good = assert_true(name .. " forced ok", forced.ok, forced.error) and good
+    good = assert_eq(name .. " forced updated", forced.updated, true) and good
+    good = assert_contains(name .. " local main updated on force", Fs.read(Fs.join(plugin_dir, "main.lua")), "version = 5") and good
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
 -- Run
 test_config_defaults_and_override()
 test_config_plugin_fallback()
@@ -614,6 +849,11 @@ test_archive_upload_failure_rolls_back()
 test_archive_remote_delete_failure_rolls_back()
 test_archive_disabled_leaves_finished_books()
 test_stats_backup()
+test_updater_up_to_date_noop()
+test_updater_downloads_swaps_and_preserves_config()
+test_updater_aborts_on_lua_syntax_error()
+test_updater_aborts_on_http_failure()
+test_updater_auto_update_disabled()
 
 io.stdout:write(string.format("\n%d passed, %d failed\n", passed, failed))
 if failed > 0 then

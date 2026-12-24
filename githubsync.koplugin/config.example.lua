@@ -67,4 +67,12 @@ return {
     -- Minimum seconds between automatic syncs. Wake events are ignored
     -- until this interval has passed.
     min_sync_interval_sec = 1800,
+
+    -- Automatically check for plugin updates during sync.
+    auto_update = true,
+
+    -- GitHub repository and branch used for plugin self-updates.
+    -- Point this at your own fork if you maintain a custom version.
+    plugin_repo = "nhoelterhoff/githubsync.koplugin",
+    plugin_branch = "main",
 }

@@ -29,6 +29,7 @@ for file in \
     github_api.lua \
     highlights.lua \
     sync_engine.lua \
+    updater.lua \
     config.example.lua
 do
     if [ ! -f "$PLUGIN_SRC/$file" ]; then

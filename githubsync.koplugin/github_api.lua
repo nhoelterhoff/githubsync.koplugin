@@ -124,10 +124,12 @@ end
 function GitHubAPI:headers(extra)
     local headers = {
         ["Accept"] = "application/vnd.github+json",
-        ["Authorization"] = "Bearer " .. (self.config.token or ""),
         ["User-Agent"] = GitHubAPI.USER_AGENT,
         ["X-GitHub-Api-Version"] = "2022-11-28",
     }
+    if self.config and self.config.token and self.config.token ~= "" then
+        headers["Authorization"] = "Bearer " .. self.config.token
+    end
     if extra then
         for k, v in pairs(extra) do
             headers[k] = v
@@ -197,8 +199,33 @@ function GitHubAPI:test_connection()
     }
 end
 
-function GitHubAPI:get_tree()
-    local url = self:repo_url("/git/trees/" .. url_encode(self.config.branch) .. "?recursive=1")
+function GitHubAPI:get_branch_sha(branch)
+    local ref = branch or self.config.branch
+    local url = self:repo_url("/commits/" .. url_encode(ref))
+    local code, body = self:request({
+        url = url,
+        method = "GET",
+        headers = self:headers(),
+    })
+    if not code then
+        return nil, body
+    end
+    if code ~= 200 then
+        return nil, self:error_message(code, body)
+    end
+    local data, err = self:decode_json(body)
+    if not data then
+        return nil, err
+    end
+    if type(data.sha) ~= "string" or data.sha == "" then
+        return nil, "missing commit sha in response"
+    end
+    return data.sha, data
+end
+
+function GitHubAPI:get_tree(ref)
+    local tree_ref = ref or self.config.branch
+    local url = self:repo_url("/git/trees/" .. url_encode(tree_ref) .. "?recursive=1")
     local code, body = self:request({
         url = url,
         method = "GET",
@@ -331,7 +358,7 @@ function GitHubAPI:walk_epubs(remote_dir, rel_dir)
     return files
 end
 
-function GitHubAPI:download_file(remote_path, dest_path)
+function GitHubAPI:download_file(remote_path, dest_path, ref)
     local parent = Fs.dirname(dest_path)
     local ok, err = Fs.mkdir_p(parent)
     if not ok then
@@ -339,7 +366,8 @@ function GitHubAPI:download_file(remote_path, dest_path)
     end
     local tmp = dest_path .. ".githubsync.tmp"
     Fs.remove(tmp)
-    local url = self:repo_url("/contents/" .. encode_path(remote_path) .. "?ref=" .. url_encode(self.config.branch))
+    local file_ref = ref or self.config.branch
+    local url = self:repo_url("/contents/" .. encode_path(remote_path) .. "?ref=" .. url_encode(file_ref))
     local code, body = self:request({
         url = url,
         method = "GET",

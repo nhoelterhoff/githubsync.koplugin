@@ -32,6 +32,9 @@ Config.DEFAULTS = {
     sync_stats = true,
     auto_sync = true,
     min_sync_interval_sec = 1800,
+    auto_update = true,
+    plugin_repo = "nhoelterhoff/githubsync.koplugin",
+    plugin_branch = "main",
 }
 
 local function copy_defaults()
@@ -145,6 +148,15 @@ function Config.normalize(raw, opts)
     if cfg.min_sync_interval_sec < 0 then
         cfg.min_sync_interval_sec = 0
     end
+    cfg.auto_update = as_bool(raw.auto_update, cfg.auto_update)
+    cfg.plugin_repo = as_string(raw.plugin_repo, cfg.plugin_repo):gsub("^/+", ""):gsub("/+$", "")
+    if cfg.plugin_repo == "" then
+        cfg.plugin_repo = Config.DEFAULTS.plugin_repo
+    end
+    cfg.plugin_branch = as_string(raw.plugin_branch, cfg.plugin_branch)
+    if cfg.plugin_branch == "" then
+        cfg.plugin_branch = Config.DEFAULTS.plugin_branch
+    end
     local download_dir = as_string(raw.download_dir, nil)
     if download_dir and download_dir ~= "" then
         cfg.download_dir = download_dir:gsub("/+$", "")
@@ -164,6 +176,7 @@ function Config.apply_overrides(cfg, overrides)
     end
     local keys = {
         "auto_sync",
+        "auto_update",
         "mirror_delete",
         "archive_on_read",
         "sync_highlights",
