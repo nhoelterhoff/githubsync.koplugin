@@ -7,32 +7,40 @@ description: Step-by-step playbook for AI agents to install and configure github
 
 Follow these steps to set up a user's GitHub reading repository, install `githubsync.koplugin` on their e-reader, and verify the first sync.
 
-## Step 1: Create the user's private GitHub reading repository
+**Default recommended auth path:** **GitHub App Device Flow** (**Tools → GitHub Sync → Sign in with GitHub**). No Personal Access Token (PAT) needs to be created or copied over USB, and tokens refresh silently in the background. You can still prefill `githubsync_config.lua` with `owner`, `repo`, `branch`, and preferences while omitting `token`.
 
-Ask the user for their GitHub username and desired repository name (for example `<user>/kindle-reading` or `<user>/koreader-library`), then create a **private** repository (via `gh repo create` if authenticated, or guide them to create it on GitHub) with these top-level folders:
+## Step 1: Create or scaffold the user's private GitHub reading repository (optional for existing repos)
 
-```text
-epubs/         active books to sync to the reader
-archive/       finished books moved off the active shelf
-highlights/    Markdown highlight exports
-metadata/      raw KOReader sidecar backups
-stats/         statistics.sqlite3 backups
-```
+Ask the user for their GitHub username and desired repository name (for example `<user>/kindle-reading` or `<user>/koreader-library`).
 
-If creating the folders via git, add a `.gitkeep` in each folder (or let the plugin create `archive/`, `highlights/`, `metadata/`, and `stats/` automatically on first sync, while creating `epubs/` with at least one `.epub` to test).
+- **If the user does not have a reading repo yet (or has an empty repo with no initial commit):** offer to create and initialize a **private** repository (via `gh repo create --private`, GitHub API, or `git init` + push) with:
+  - A short `README.md` explaining the folder layout and where to drop `.epub` files.
+  - The standard folder structure so `main` has an initial commit and the layout is immediately clear:
 
-## Step 2: Create a least-privilege fine-grained PAT
+    ```text
+    epubs/.gitkeep         active books to sync to the reader
+    archive/.gitkeep       finished books moved off the active shelf
+    highlights/.gitkeep    Markdown highlight exports
+    metadata/.gitkeep      raw KOReader sidecar backups
+    stats/.gitkeep         statistics.sqlite3 backups
+    ```
 
-Guide the user to create a fine-grained Personal Access Token at:
-`https://github.com/settings/personal-access-tokens/new`
+- **If the repository is already initialized:** scaffolding is optional — the plugin automatically creates `archive/`, `highlights/`, `metadata/`, and `stats/` on first write. Only `epubs/` (with at least one `.epub` to test) is needed to start syncing.
 
-- **Repository access**: **Only select repositories** → choose *only* the reading repository created in Step 1.
-- **Permissions → Repository permissions**: **Contents: Read and write** (no other permissions needed).
-- **Expiration**: choose an expiration date the user is comfortable rotating.
+## Step 2: Import existing books & docs (optional)
 
-**Security rules for the agent:**
-- Never echo, print, log, or commit the user's token.
-- Never write `githubsync_config.lua` inside a git-tracked directory or commit it.
+Ask the user where they currently keep their books or documents — for example:
+- A local folder (e.g. `~/Books`, `~/Downloads`)
+- A Calibre library
+- iCloud Drive / Google Drive / Dropbox
+- Existing files already on the connected e-reader
+
+Offer to copy and commit supported files (`.epub`, `.pdf`, `.mobi`, `.azw3`, `.cbz`, etc.) into `epubs/` in their reading repository so their library is ready on first sync.
+
+- **Confirm the exact list of files** with the user before copying or pushing anything to GitHub.
+- **Privacy reminder:** confirm the reading repository is **private** if importing copyrighted books or personal documents.
+- **Size limits:** respect GitHub's **100 MB per-file limit** and warn the user about any large files (e.g. > 50 MB) before committing.
+- Note that `githubsync.koplugin` currently syncs `.epub` files from `epubs/` automatically; other formats can still be stored in the repo or converted (e.g. via Calibre) if the user wants them synced.
 
 ## Step 3: Download the latest release zip
 
@@ -67,7 +75,7 @@ Target KOReader paths on the device:
 
 If the e-reader is not connected yet, give the user the exact target paths for their device.
 
-## Step 5: Unzip the plugin and write `githubsync_config.lua`
+## Step 5: Unzip the plugin and optionally prefill `githubsync_config.lua`
 
 1. Extract `githubsync.koplugin.zip` into the device's KOReader `plugins/` folder so that `<plugins>/githubsync.koplugin/_meta.lua` and `<plugins>/githubsync.koplugin/main.lua` exist:
 
@@ -75,31 +83,58 @@ If the e-reader is not connected yet, give the user the exact target paths for t
    unzip -o /tmp/githubsync.koplugin.zip -d "<PLUGINS_DIR>"
    ```
 
-2. Write `githubsync_config.lua` into KOReader's `settings/` folder (preferred, so it stays separate from plugin files) or into `<PLUGINS_DIR>/githubsync.koplugin/githubsync_config.lua`:
+2. **Recommended — Prefilled preferences with Device Flow (no PAT needed):**
+   Offer to write `githubsync_config.lua` into KOReader's `settings/` folder (preferred, so it stays separate from plugin files) with `owner`, `repo`, `branch`, and any preferences the user wants — **leaving `token` omitted or empty**:
 
    ```lua
    return {
        owner = "<github-username>",
        repo = "<reading-repo-name>",
        branch = "main",
-       token = "<fine-grained-pat>",
 
+       -- Optional preferences (adjust or omit to use defaults):
+       epubs_path = "epubs",
+       archive_path = "archive",
+       -- download_dir = "/mnt/us/documents/Daily",
+       archive_on_read = true,
+       archive_percent_threshold = 0.95,
+       mirror_delete = true,
+       sync_highlights = true,
+       sync_stats = true,
+       auto_sync = true,
+       min_sync_interval_sec = 1800,
        auto_update = true,
        update_channel = "releases",
-
-       archive_on_read = true,
-       archive_path = "archive",
    }
    ```
 
-3. Remove `/tmp/githubsync.koplugin.zip` once installed.
+   When the user signs in via **Tools → GitHub Sync → Sign in with GitHub** on the e-reader, the OAuth token is saved to `githubsync_auth.json` and immediately merged with these prefilled `owner`/`repo` and preferences (no need to pick the repo again on e-ink, though they can still switch anytime via **Select repository**).
 
-## Step 6: Eject, restart KOReader, and verify
+   *(You can also skip `githubsync_config.lua` completely for a pure zero-USB-config setup — the user will simply pick their repository on the e-reader right after signing in.)*
+
+3. **Optional advanced/manual fallback — Fine-grained PAT:**
+   If the user prefers a fine-grained Personal Access Token instead of GitHub App Device Flow:
+   - Guide them to `https://github.com/settings/personal-access-tokens/new`
+   - **Repository access:** **Only select repositories** → choose *only* the reading repository.
+   - **Permissions → Repository permissions:** **Contents: Read and write**.
+   - Add `token = "<fine-grained-pat>"` to `githubsync_config.lua`. A non-empty `token` in `githubsync_config.lua` always takes precedence over Device Flow.
+
+   **Security rules for the agent:**
+   - Never echo, print, log, or commit the user's token.
+   - Never write `githubsync_config.lua` or `githubsync_auth.json` inside a git-tracked directory or commit them.
+
+4. Remove `/tmp/githubsync.koplugin.zip` once installed.
+
+## Step 6: Eject, sign in on the e-reader, and verify
 
 1. Safely eject the e-reader (`diskutil eject /Volumes/...` on macOS, `umount` on Linux, or Safely Remove Hardware on Windows).
 2. Restart KOReader fully.
-3. On the device, open **Tools → GitHub Sync → Test connection** to confirm the token and repository.
-4. Run **Tools → GitHub Sync → Sync now** to verify the first sync.
+3. *(Device Flow — recommended)* On the e-reader, open **Tools → GitHub Sync → Sign in with GitHub**:
+   - Scan the QR code (or visit `github.com/login/device` on a phone/computer) and enter the shown code.
+   - Authorize the GitHub App and grant it access to the reading repository.
+   - If `owner`/`repo` were prefilled in `githubsync_config.lua`, the plugin uses them immediately; otherwise pick the reading repository in the on-device picker.
+4. Run **Tools → GitHub Sync → Test connection** to confirm access.
+5. Run **Tools → GitHub Sync → Sync now** to verify the first sync.
 
 ## Troubleshooting
 
@@ -107,6 +142,7 @@ If the e-reader is not connected yet, give the user the exact target paths for t
 | --- | --- | --- |
 | **GitHub Sync** missing from **Tools** menu | Wrong folder nesting (e.g. `plugins/githubsync.koplugin/githubsync.koplugin/`) | Ensure `<plugins>/githubsync.koplugin/_meta.lua` exists and restart KOReader. |
 | Sync skipped or fails immediately | Device Wi-Fi is off | Turn on Wi-Fi on the e-reader and run **Tools → GitHub Sync → Sync now**. |
-| `404 Not Found` on a private repo | Token is not scoped to the repo, or `owner`/`repo` has a typo | Check `owner`/`repo` in `githubsync_config.lua` and verify the fine-grained PAT includes that exact repository. |
-| `403 Forbidden` when uploading highlights or archiving | Token only has read-only access | Update the fine-grained PAT to grant **Contents: Read and write** and update `githubsync_config.lua`. |
+| No repositories shown in **Select repository** | GitHub App not granted access to the reading repo | Open GitHub App installation settings on github.com, grant access to the reading repo, then retry **Select repository**. |
+| `404 Not Found` on a private repo | Token/app is not granted access to the repo, or `owner`/`repo` has a typo | Check `owner`/`repo` (or re-run **Select repository**) and verify repository access. |
+| `403 Forbidden` when uploading highlights or archiving | Token only has read-only access | Ensure the GitHub App or fine-grained PAT has **Contents: Read and write**. |
 | Config changes not picked up | KOReader cached the old config | Run **Tools → GitHub Sync → Settings → Reload config file** or restart KOReader. |

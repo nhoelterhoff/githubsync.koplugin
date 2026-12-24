@@ -33,6 +33,7 @@ function SyncEngine:new(opts)
     local obj = {
         config = opts.config,
         api = opts.api,
+        auth = opts.auth,
         state_path = opts.state_path,
         settings_dir = opts.settings_dir,
         extra_docs = opts.extra_docs or {},
@@ -111,7 +112,7 @@ function SyncEngine:ensure_api()
     if self.api then
         return self.api
     end
-    self.api = GitHubAPI:new(self.config)
+    self.api = GitHubAPI:new(self.config, nil, self.auth)
     return self.api
 end
 
