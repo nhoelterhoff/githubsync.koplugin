@@ -82,3 +82,25 @@ jobs:
             echo "ERROR: githubsync_auth.json must not be packaged" >&2
             exit 1
           fi
+          if echo "$LISTING" | grep -q "^skills/\|/skills/"; then
+            echo "ERROR: skills/ must not be packaged inside plugin zip" >&2
+            exit 1
+          fi
+
+  test-skill:
+    name: test-skill
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install skill script dependencies
+        run: pip install -r skills/install-githubsync/scripts/requirements.txt
+
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -p "test_*.py" -v

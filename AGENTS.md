@@ -12,6 +12,8 @@ If a user pasted this repository URL and asked you to install or set up `githubs
 lua5.4 tests/run.lua
 luajit tests/run.lua
 luacheck githubsync.koplugin tests
+pip install -r skills/install-githubsync/scripts/requirements.txt
+python3 -m unittest discover -s tests -p "test_*.py" -v
 sh scripts/package.sh
 ```
 

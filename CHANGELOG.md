@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Standalone EPUB 3 converter (`scripts/to_epub.py`) bundled in the `install-githubsync` skill for converting web articles, HTML, Markdown, and text, with optional deduplicated reading pipelines.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added
