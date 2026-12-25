@@ -1609,6 +1609,362 @@ local function test_repo_404_error_formatting()
     if good then ok(name) end
 end
 
+-- ---------------------------------------------------------------------------
+-- Progress reporting and manual sync UI
+-- ---------------------------------------------------------------------------
+
+local function describe_events(events)
+    local out = {}
+    for i = 1, #events do
+        local e = events[i]
+        local text = e.stage
+        if e.current then
+            text = text .. " " .. e.current .. "/" .. e.total .. " " .. e.file
+        end
+        out[i] = text
+    end
+    return table.concat(out, "; ")
+end
+
+local function test_sync_progress_events()
+    local name = "sync on_progress reports ordered stages and real download counts"
+    local tmp = tempdir()
+    local mock = MockGitHub:new()
+    mock:put_local("epubs/a.epub", "A")
+    mock:put_local("epubs/b.epub", "B")
+    mock:put_local("epubs/c.epub", "C")
+    local engine, _, download_dir = make_engine(tmp, mock)
+    local good = true
+
+    local events, requests_at = {}, {}
+    local function record(info)
+        events[#events + 1] = info
+        requests_at[#requests_at + 1] = #mock.requests
+    end
+    engine:sync({ on_progress = record })
+    good = assert_eq(name .. " first run", describe_events(events),
+        "listing; downloading 1/3 a.epub; downloading 2/3 b.epub; downloading 3/3 c.epub; highlights; stats") and good
+    good = assert_eq(name .. " listing precedes requests", requests_at[1], 0) and good
+    good = assert_true(name .. " each download is announced first", requests_at[2] < requests_at[3]) and good
+
+    -- a: finished, b: gone remotely, c: unchanged, d: new, e: new but failing.
+    attach_sidecar(download_dir, "a.epub", "metadata_complete.lua")
+    mock.files["epubs/b.epub"] = nil
+    mock:put_local("epubs/d.epub", "D")
+    mock:put_local("epubs/e.epub", "E")
+    mock.fail_download_paths["epubs/e.epub"] = true
+    events = {}
+    local result = engine:sync({ on_progress = record })
+    good = assert_eq(name .. " mixed run", describe_events(events),
+        "listing; downloading 1/2 d.epub; downloading 2/2 e.epub; highlights; "
+        .. "archiving 1/1 a.epub; deleting 1/1 b.epub; stats") and good
+    good = assert_eq(name .. " skipped", result.skipped, 2) and good
+    good = assert_eq(name .. " downloaded", result.downloaded, 1) and good
+    good = assert_eq(name .. " error count", #result.errors, 1) and good
+    good = assert_contains(name .. " error names file", result.errors[1], "e.epub: ") and good
+
+    mock.fail_download_paths = {}
+    local thrown = engine:sync({ on_progress = function() error("ui broke") end })
+    good = assert_true(name .. " throwing callback is harmless", thrown.ok, thrown.last_error) and good
+    good = assert_eq(name .. " throwing callback still downloads", thrown.downloaded, 1) and good
+    good = assert_true(name .. " callback optional", engine:sync({}).ok and engine:sync().ok) and good
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+local function test_updater_progress_events()
+    local name = "updater on_progress reports versions, files, and applying"
+    local tmp = tempdir()
+    local sha = "abcdef1234567890abcdef1234567890abcdef12"
+    local mock = MockGitHub:new({
+        owner = "nhoelterhoff",
+        repo = "githubsync.koplugin",
+        branch = "main",
+        commit_sha = sha,
+        latest_release = { tag_name = "v0.2.2" },
+    })
+    populate_remote_plugin(mock, 2)
+    local updater, plugin_dir, state_path = setup_updater_env(tmp, mock, { update_channel = "releases" })
+    write(Fs.join(plugin_dir, "_meta.lua"), 'return { version = "0.2.1" }\n')
+
+    local events = {}
+    local main_at_apply
+    local function record(info)
+        events[#events + 1] = info
+        if info.stage == "applying" then
+            main_at_apply = Fs.read(Fs.join(plugin_dir, "main.lua"))
+        end
+    end
+    local good = true
+    local res = updater:check_and_update({ on_progress = record })
+    good = assert_true(name .. " updated", res.updated, res.error) and good
+    good = assert_eq(name .. " result from_version", res.from_version, "v0.2.1") and good
+    good = assert_eq(name .. " result version", res.version, "v0.2.2") and good
+    good = assert_eq(name .. " events", describe_events(events),
+        "checking; downloading 1/3 _meta.lua; downloading 2/3 helper.lua; downloading 3/3 main.lua; applying") and good
+    good = assert_eq(name .. " checking version", events[1].current_version, "0.2.1") and good
+    for i = 2, #events do
+        good = assert_eq(name .. " from " .. i, events[i].from_version, "v0.2.1") and good
+        good = assert_eq(name .. " to " .. i, events[i].to_version, "v0.2.2") and good
+    end
+    good = assert_contains(name .. " applying precedes swap", main_at_apply, "version = 1") and good
+
+    events = {}
+    updater:check_and_update({ on_progress = record })
+    good = assert_eq(name .. " up to date only checks", describe_events(events), "checking") and good
+
+    -- The main channel identifies both ends by commit SHA.
+    write(state_path, Json.encode({ plugin_commit_sha = "1111111111111111111111111111111111111111" }))
+    updater.config.update_channel = "main"
+    local main_res = updater:check_and_update({ on_progress = function() error("ui broke") end })
+    good = assert_true(name .. " throwing callback is harmless", main_res.updated, main_res.error) and good
+    good = assert_eq(name .. " main from_version", main_res.from_version, "1111111") and good
+    good = assert_eq(name .. " main version", main_res.version, "abcdef1") and good
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+-- Load main.lua against minimal KOReader stubs. Calls fn(plugin, ui) and
+-- restores package.loaded afterwards.
+local function with_plugin(fn)
+    local ui = { open = {}, shown = {}, toasts = {}, repaints = 0, refreshes = 0 }
+    local function widget_class(kind)
+        return {
+            new = function(_, o)
+                o.kind = kind
+                return o
+            end,
+        }
+    end
+    local UIManager = {}
+    function UIManager.show(_, widget)
+        if widget.kind == "toast" then
+            ui.toasts[#ui.toasts + 1] = widget.text
+            return
+        end
+        ui.open[#ui.open + 1] = widget
+        ui.shown[#ui.shown + 1] = widget.text
+        ui.max_open = math.max(ui.max_open or 0, #ui.open)
+    end
+    function UIManager.close(_, widget)
+        for i = #ui.open, 1, -1 do
+            if ui.open[i] == widget then
+                table.remove(ui.open, i)
+            end
+        end
+    end
+    function UIManager.forceRePaint()
+        ui.repaints = ui.repaints + 1
+        if ui.repaint_error then
+            error("repaint failed")
+        end
+    end
+    function UIManager.askForRestart(_, text)
+        ui.restart_text = text
+    end
+    local file_manager = {
+        instance = {
+            onRefresh = function()
+                ui.refreshes = ui.refreshes + 1
+            end,
+        },
+    }
+    local function noop() end
+    local stubs = {
+        ["ui/widget/container/widgetcontainer"] = { extend = function(_, o) return o end },
+        ["ui/uimanager"] = UIManager,
+        ["ui/widget/infomessage"] = widget_class("info"),
+        ["ui/widget/notification"] = widget_class("toast"),
+        ["ui/widget/inputdialog"] = widget_class("input"),
+        ["ui/widget/pathchooser"] = widget_class("path"),
+        ["datastorage"] = {},
+        ["luasettings"] = {},
+        ["ui/network/manager"] = { runWhenOnline = function(_, cb) cb() end },
+        ["logger"] = { dbg = noop, info = noop, warn = noop, err = noop },
+        ["gettext"] = function(text) return text end,
+        ["ffi/util"] = {
+            template = function(text, ...)
+                local args = { ... }
+                return (text:gsub("%%(%d)", function(i) return tostring(args[tonumber(i)]) end))
+            end,
+        },
+        ["apps/filemanager/filemanager"] = file_manager,
+    }
+    local saved = {}
+    for mod, stub in pairs(stubs) do
+        saved[mod] = package.loaded[mod] or false -- pragma: allowlist secret
+        package.loaded[mod] = stub
+    end
+    local success, err = pcall(function()
+        local plugin = assert(loadfile(PLUGIN .. "/main.lua"))()
+        plugin.path = PLUGIN
+        ui.file_manager = file_manager
+        fn(plugin, ui)
+    end)
+    for mod, previous in pairs(saved) do
+        package.loaded[mod] = previous or nil
+    end
+    return success, err
+end
+
+local function test_manual_sync_ui()
+    local name = "manual sync shows progress, a final dialog, and refreshes the File Browser"
+    local tmp = tempdir()
+    local mock = MockGitHub:new()
+    mock:put_local("epubs/AI Computers.epub", "AI")
+    local engine, cfg, download_dir = make_engine(tmp, mock, { auto_update = false }) -- pragma: allowlist secret
+    local good = true
+    local success, err = with_plugin(function(plugin, ui)
+        plugin.makeEngine = function() return engine end
+
+        ui.repaint_error = true -- A failing repaint must not break the sync.
+        plugin:onSyncNow()
+        good = assert_eq(name .. " listing text", ui.shown[1], "Syncing with GitHub…\nListing remote EPUBs…") and good
+        good = assert_eq(name .. " download text", ui.shown[2],
+            "Syncing with GitHub…\nDownloading 1 / 1:\nAI Computers.epub") and good
+        good = assert_eq(name .. " every dialog repainted", ui.repaints, #ui.shown) and good
+        good = assert_eq(name .. " one dialog at a time", ui.max_open, 1) and good
+        good = assert_eq(name .. " only the result stays open", #ui.open, 1) and good
+        good = assert_eq(name .. " result text", ui.open[1].text,
+            "GitHub Sync finished.\n\nDownloaded: 1\nArchived: 0\nDeleted: 0\nHighlights backed up: 0\n"
+            .. "Reading stats backed up: no\nDownload folder: " .. download_dir) and good
+        good = assert_eq(name .. " refreshed", ui.refreshes, 1) and good
+        good = assert_eq(name .. " no toast", #ui.toasts, 0) and good
+
+        -- Automatic sync: silent, and refreshes only when files changed.
+        ui.open, ui.shown = {}, {}
+        plugin:runSync({ manual = false }) -- pragma: allowlist secret
+        good = assert_eq(name .. " unchanged auto sync does not refresh", ui.refreshes, 1) and good
+        mock:put_local("epubs/new.epub", "NEW")
+        plugin:runSync({ manual = false }) -- pragma: allowlist secret
+        good = assert_eq(name .. " changed auto sync refreshes", ui.refreshes, 2) and good
+        good = assert_eq(name .. " auto sync is silent", #ui.shown + #ui.toasts, 0) and good
+
+        -- Without onRefresh, fall back to the file chooser. A closed browser is fine.
+        local fallback = 0
+        ui.file_manager.instance = { file_chooser = { refreshPath = function() fallback = fallback + 1 end } }
+        plugin:refreshFileBrowser()
+        ui.file_manager.instance = nil
+        plugin:refreshFileBrowser()
+        good = assert_eq(name .. " file chooser fallback", fallback, 1) and good
+
+        -- A listing failure is fatal and keeps the enriched 404 message.
+        ui.open = {}
+        engine.api.list_epubs = function() return nil, "GitHub HTTP 404: Not Found" end
+        plugin:onSyncNow()
+        good = assert_eq(name .. " fatal closes progress", #ui.open, 1) and good
+        good = assert_contains(name .. " fatal prefix", ui.open[1].text, "GitHub Sync failed:\nRepository ") and good
+        good = assert_contains(name .. " fatal 404 repo", ui.open[1].text, cfg.owner .. "/" .. cfg.repo) and good
+
+        -- A crash closes the progress dialog and does not block later syncs.
+        ui.open = {}
+        engine.api.list_epubs = function() error("boom") end
+        plugin:onSyncNow()
+        good = assert_eq(name .. " crash closes progress", #ui.open, 1) and good
+        good = assert_contains(name .. " crash message", ui.open[1].text, "boom") and good
+        good = assert_eq(name .. " crash resets syncing", plugin.syncing, false) and good -- pragma: allowlist secret
+    end)
+    good = assert_true(name .. " runs", success, tostring(err)) and good
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+local function test_sync_result_formatting()
+    local name = "sync result dialog lists errors and truncates long lists"
+    local good = true
+    local success, err = with_plugin(function(plugin)
+        local errors = {}
+        for i = 1, 6 do
+            errors[i] = "book" .. i .. ".epub: failed\nbadly"
+        end
+        local result = { downloaded = 2, skipped = 3, errors = errors }
+        local text = plugin.formatSyncResult(result, "/books")
+        good = assert_contains(name .. " header", text, "GitHub Sync finished with errors.") and good
+        good = assert_contains(name .. " unchanged", text, "Downloaded: 2\nUnchanged: 3\n") and good
+        good = assert_contains(name .. " errors one per line", text,
+            "Errors (6):\nbook1.epub: failed badly\nbook2.epub: failed badly\n") and good
+        good = assert_eq(name .. " six errors are not truncated", text:find("more", 1, true), nil) and good
+        errors[7] = "book7.epub: failed"
+        errors[8] = "book8.epub: failed"
+        text = plugin.formatSyncResult(result, "/books")
+        good = assert_contains(name .. " truncated", text, "book6.epub: failed badly\n…and 2 more") and good
+        good = assert_eq(name .. " seventh hidden", text:find("book7", 1, true), nil) and good
+    end)
+    good = assert_true(name .. " runs", success, tostring(err)) and good
+    if good then ok(name) end
+end
+
+local function test_manual_update_ui()
+    local name = "manual update check shows progress, version change, and menu version"
+    local good = true
+    local success, err = with_plugin(function(plugin, ui)
+        local behavior
+        plugin.makeUpdater = function()
+            return {
+                config = { auto_update = true },
+                check_and_update = function(_, opts) return behavior(opts) end,
+            }
+        end
+        behavior = function(opts)
+            local report = opts.on_progress or function() end
+            report({ stage = "checking", current_version = "0.2.1" })
+            report({ stage = "downloading", from_version = "v0.2.1", to_version = "v0.2.2",
+                current = 1, total = 2, file = "main.lua" })
+            report({ stage = "applying", from_version = "v0.2.1", to_version = "v0.2.2" })
+            return { ok = true, updated = true, sha = "abcdef123", from_version = "v0.2.1", version = "v0.2.2" }
+        end
+        plugin:onCheckForUpdate()
+        good = assert_eq(name .. " checking", ui.shown[1],
+            "Checking for GitHub Sync updates…\nInstalled version: v0.2.1") and good
+        good = assert_eq(name .. " downloading", ui.shown[2],
+            "Updating GitHub Sync…\nv0.2.1 → v0.2.2\nDownloading 1 / 2:\nmain.lua") and good
+        good = assert_eq(name .. " applying", ui.shown[3],
+            "Updating GitHub Sync…\nv0.2.1 → v0.2.2\nApplying update…") and good
+        good = assert_eq(name .. " progress closed", #ui.open, 0) and good
+        good = assert_eq(name .. " restart prompt", ui.restart_text,
+            "GitHub Sync updated: v0.2.1 → v0.2.2.\n\nRestart KOReader now to apply the update?") and good
+
+        plugin:promptRestart({ sha = "abcdef123456" })
+        good = assert_contains(name .. " sha fallback", ui.restart_text, "was updated to abcdef1.") and good
+
+        -- Background checks never report progress.
+        plugin.update_applied = nil
+        ui.shown = {}
+        plugin:checkForPluginUpdate({ manual = false }) -- pragma: allowlist secret
+        good = assert_eq(name .. " background is silent", #ui.shown + #ui.toasts, 0) and good
+
+        plugin.update_applied = nil
+        behavior = function(opts)
+            opts.on_progress({ stage = "checking" })
+            error("boom")
+        end
+        plugin:onCheckForUpdate()
+        good = assert_eq(name .. " crash closes progress", #ui.open, 1) and good
+        good = assert_contains(name .. " crash message", ui.open[1].text, "Plugin update failed:") and good
+        good = assert_eq(name .. " crash resets updating", plugin.updating, false) and good -- pragma: allowlist secret
+
+        local function update_label()
+            local items = {}
+            plugin:addToMainMenu(items)
+            for _, item in ipairs(items.githubsync.sub_item_table) do
+                local label = item.text or (item.text_func and item.text_func())
+                if label:find("Check for plugin update", 1, true) then
+                    return label
+                end
+            end
+        end
+        plugin.loadConfig = function() return nil end
+        good = assert_eq(name .. " menu version", update_label(),
+            "Check for plugin update (v" .. Updater.read_installed_version(PLUGIN) .. ")") and good
+        plugin.path = "/nonexistent"
+        good = assert_eq(name .. " menu without version", update_label(), "Check for plugin update") and good
+    end)
+    good = assert_true(name .. " runs", success, tostring(err)) and good
+    if good then ok(name) end
+end
+
 -- Run
 test_config_defaults_and_override()
 test_config_plugin_fallback()
@@ -1638,6 +1994,11 @@ test_updater_preserves_auth_json()
 test_repo_listing_and_selection()
 test_default_http_request_luasec_and_redirects()
 test_repo_404_error_formatting()
+test_sync_progress_events()
+test_updater_progress_events()
+test_manual_sync_ui()
+test_sync_result_formatting()
+test_manual_update_ui()
 
 io.stdout:write(string.format("\n%d passed, %d failed\n", passed, failed))
 if failed > 0 then

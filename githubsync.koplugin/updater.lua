@@ -239,8 +239,21 @@ function Updater.validate_lua_files(stage_dir, files)
     return true
 end
 
+local function version_label(version)
+    if not version or version == "" then
+        return nil
+    end
+    return (tostring(version):gsub("^(%d)", "v%1"))
+end
+
+local function short_sha(sha)
+    return sha and tostring(sha):sub(1, 7) or nil
+end
+
+--- opts.on_progress (optional) receives { stage, ... } tables while an update runs.
 function Updater:check_and_update(opts)
     opts = opts or {}
+    local report = Compat.progress_reporter(opts.on_progress)
     local cfg = self.config or {}
 
     if not opts.force and not cfg.auto_update then
@@ -271,6 +284,9 @@ function Updater:check_and_update(opts)
             }
         end
     end
+
+    local installed_ver = Updater.read_installed_version(self.plugin_dir)
+    report({ stage = "checking", current_version = installed_ver })
 
     local channel = (cfg.update_channel or Config.DEFAULTS.update_channel or "releases"):lower()
     local latest_sha, api, sha_err, release_tag
@@ -334,6 +350,17 @@ function Updater:check_and_update(opts)
         }
     end
 
+    -- _meta.lua often keeps the same version between commits, so the main channel
+    -- identifies both ends of the update by commit SHA instead.
+    local from_label, to_label
+    if release_tag then
+        from_label = version_label(installed_ver) or short_sha(state.plugin_commit_sha)
+        to_label = version_label(release_tag)
+    else
+        from_label = short_sha(state.plugin_commit_sha) or version_label(installed_ver)
+        to_label = short_sha(latest_sha)
+    end
+
     local files, list_err = self:list_plugin_files(api, latest_sha)
     if not files then
         return {
@@ -371,6 +398,14 @@ function Updater:check_and_update(opts)
         if not Fs.is_within(staged_path, stage_dir) then
             return abort("unsafe staging path: " .. file.rel)
         end
+        report({
+            stage = "downloading",
+            from_version = from_label,
+            to_version = to_label,
+            current = i,
+            total = #files,
+            file = file.rel,
+        })
         local dl_ok, dl_err = api:download_file(file.path, staged_path, latest_sha)
         if not dl_ok then
             return abort("download failed for " .. file.rel .. ": " .. tostring(dl_err))
@@ -384,6 +419,7 @@ function Updater:check_and_update(opts)
     end
 
     -- 3. Swap validated files into place, never touching githubsync_config.lua.
+    report({ stage = "applying", from_version = from_label, to_version = to_label })
     for i = 1, #files do
         local file = files[i]
         if not is_protected(file.rel) then
@@ -417,7 +453,8 @@ function Updater:check_and_update(opts)
         ok = true,
         updated = true,
         sha = latest_sha,
-        version = release_tag or Updater.read_installed_version(self.plugin_dir),
+        from_version = from_label,
+        version = to_label,
         previous_sha = previous_sha,
         files_updated = #files,
     }

@@ -108,13 +108,13 @@ To keep a finished book on the reader, set `archive_on_read = false` or turn off
 
 **Tools → GitHub Sync**
 
-- **Sync now** — manual sync with a short summary
+- **Sync now** — manual sync with live progress, then a summary with any errors; refreshes the File Browser
 - **Test connection** — checks the token and repository
 - **Sign in with GitHub** — starts GitHub App Device Flow (shows code + scannable QR code, polls in the background, and opens the repository picker if no repo is configured yet)
 - **Select repository** — switch your synced GitHub repository right on the e-reader
 - **Sign out** — clears `githubsync_auth.json` when signed in via Device Flow
 - **Settings** — auto-sync, auto-update plugin, archive finished books, mirror-delete, highlight backup, stats backup, download folder, reload config
-- **Check for plugin update** — manually checks GitHub for a newer plugin version and prompts to restart KOReader after updating
+- **Check for plugin update (vX.Y.Z)** — shows the installed version, manually checks GitHub for a newer one with live progress, and prompts to restart KOReader after updating
 - **Last sync status** — timestamp, result, repository, auth mode, installed plugin commit, and last error
 
 Automatic sync runs on Wi-Fi connect, resume, and book close, at most once per `min_sync_interval_sec` (default 1800). If the device is offline, automatic sync skips quietly and waits for Wi-Fi. It does not open the "Connecting to Wi-Fi" dialog.

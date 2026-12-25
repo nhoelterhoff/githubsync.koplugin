@@ -33,6 +33,19 @@ function Compat.logger()
     }
 end
 
+--- Wrap an optional progress callback so a failing UI can never abort the work.
+function Compat.progress_reporter(on_progress)
+    if type(on_progress) ~= "function" then
+        return function() end
+    end
+    return function(info)
+        local ok, err = pcall(on_progress, info)
+        if not ok then
+            Compat.logger().warn("GitHub Sync: progress callback failed:", tostring(err))
+        end
+    end
+end
+
 function Compat.lfs()
     return try_require("libs/libkoreader-lfs") or try_require("lfs")
 end

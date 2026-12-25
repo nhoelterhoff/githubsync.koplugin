@@ -2,5 +2,5 @@ local _ = require("gettext")
 return {
     fullname = _("GitHub Sync"),
     description = _([[Sync EPUBs and reading metadata with your own GitHub repository.]]),
-    version = "0.2.1",
+    version = "0.2.2",
 }

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-24
+
+### Added
+
+- Live progress for **Sync now** (listing, downloading `3 / 15`, highlights, archiving, deleting, stats), repainted immediately so e-ink screens no longer look frozen.
+- Live progress for **Check for plugin update**, and a restart prompt that shows the version change (for example `v0.2.1 → v0.2.2`).
+- Installed plugin version in the **Check for plugin update** menu entry.
+
+### Changed
+
+- **Sync now** ends with a dialog listing the results, the download folder, and any errors instead of a 4-second toast. Automatic sync stays silent.
+- The File Browser refreshes after a sync, so new books appear without leaving the folder.
+
+### Fixed
+
+- Explain HTTP 404 on the reading repository, including how to install the GitHub App on it, and document that step in the README and install skill.
+- Allow another sync or update check after one stops unexpectedly, instead of reporting it as still running.
+- Encode empty files correctly when LuaSocket's `mime` module is available.
+
 ## [0.2.1] - 2026-12-24
 
 ### Added
@@ -43,7 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automatic plugin self-updater supporting both `releases` (default) and `main` update channels, with `loadfile()` syntax validation and protection for `githubsync_config.lua`.
 - Offline unit test suite running under both Lua 5.4 and LuaJIT, `luacheck` linting, and release packaging workflow.
 
-[Unreleased]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/nhoelterhoff/githubsync.koplugin/releases/tag/v0.1.0
