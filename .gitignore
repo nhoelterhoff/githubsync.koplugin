@@ -6,4 +6,6 @@ githubsync_auth.json
 .DS_Store
 __pycache__/
 *.pyc
+e2e-artifacts/
+tests/e2e/artifacts/
 

@@ -207,7 +207,10 @@ lua5.4 tests/run.lua
 luajit tests/run.lua
 luacheck githubsync.koplugin tests
 sh scripts/package.sh
+bash tests/e2e/run_koreader_e2e.sh
 ```
+
+See [tests/e2e/README.md](tests/e2e/README.md) for prerequisites and options for the headless KOReader E2E harness.
 
 The zip is written to `dist/githubsync.koplugin.zip` with `githubsync.koplugin/` at the root.
 
