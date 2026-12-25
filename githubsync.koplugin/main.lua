@@ -496,11 +496,11 @@ function GitHubSync:runSync(opts)
     if opts.manual or result.downloaded + result.archived + result.deleted > 0 then
         self:refreshFileBrowser()
     end
-    if opts.manual then
-        self:showResult(self.formatSyncResult(result, engine.config.download_dir))
-    end
     if not result.ok then
         logger.warn("GitHub Sync finished with errors:", result.last_error)
+        if opts.manual then
+            self:showResult(self.formatSyncResult(result, engine.config.download_dir))
+        end
         return result
     end
 

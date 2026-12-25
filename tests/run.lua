@@ -2152,11 +2152,11 @@ local function with_plugin(fn)
 end
 
 local function test_manual_sync_ui()
-    local name = "manual sync shows progress, a final dialog, and refreshes the File Browser"
+    local name = "manual sync shows progress, finishes quietly on success, and refreshes the File Browser"
     local tmp = tempdir()
     local mock = MockGitHub:new()
     mock:put_local("epubs/AI Computers.epub", "AI")
-    local engine, cfg, download_dir = make_engine(tmp, mock, { auto_update = false }) -- pragma: allowlist secret
+    local engine, cfg = make_engine(tmp, mock, { auto_update = false }) -- pragma: allowlist secret
     local good = true
     local success, err = with_plugin(function(plugin, ui)
         plugin.makeEngine = function() return engine end
@@ -2166,18 +2166,33 @@ local function test_manual_sync_ui()
         good = assert_eq(name .. " initial text", ui.shown[1], "GitHub Sync\nChecking connection…") and good
         good = assert_eq(name .. " listing text", ui.shown[2], "GitHub Sync\nListing books…") and good
         good = assert_eq(name .. " download text", ui.shown[3], "GitHub Sync\nSyncing… (1/1)") and good
-        for i = 1, #ui.shown - 1 do
+        for i = 1, #ui.shown do
             good = assert_eq(name .. " no filename in progress " .. i,
                 ui.shown[i]:find("AI Computers", 1, true), nil) and good
         end
         good = assert_true(name .. " every step repainted", ui.repaints >= #ui.shown) and good
         good = assert_eq(name .. " one dialog at a time", ui.max_open, 1) and good
-        good = assert_eq(name .. " only the result stays open", #ui.open, 1) and good
-        good = assert_eq(name .. " result text", ui.open[1].text,
-            "GitHub Sync finished.\n\nDownloaded: 1\nArchived: 0\nDeleted: 0\nNote files pushed: 0\nHighlights backed up: 0\n"
-            .. "Reading stats backed up: no\nDownload folder: " .. download_dir) and good
+        good = assert_eq(name .. " no result dialog stays open on success", #ui.open, 0) and good
         good = assert_eq(name .. " refreshed", ui.refreshes, 1) and good
         good = assert_eq(name .. " no toast", #ui.toasts, 0) and good
+        local state = engine:load_state()
+        good = assert_true(name .. " recorded last_sync", state.last_sync ~= nil) and good
+        good = assert_contains(name .. " recorded last_result", state.last_result or "", "Downloaded 1") and good
+
+        -- Per-file errors on manual sync still show the error summary dialog.
+        ui.open, ui.shown = {}, {}
+        mock:put_local("epubs/broken.epub", "BROKEN")
+        local orig_download = engine.api.download_file
+        engine.api.download_file = function() return false, "download failed" end -- pragma: allowlist secret
+        plugin:onSyncNow()
+        engine.api.download_file = orig_download
+        good = assert_eq(name .. " per-file error opens result dialog", #ui.open, 1) and good
+        good = assert_contains(name .. " per-file error header",
+            ui.open[1].text, "GitHub Sync finished with errors.") and good
+        good = assert_contains(name .. " per-file error detail",
+            ui.open[1].text, "download failed") and good
+        mock.files["epubs/broken.epub"] = nil
+        ui.refreshes = 1
 
         -- Automatic sync: silent, and refreshes only when files changed.
         ui.open, ui.shown = {}, {}
@@ -2331,7 +2346,10 @@ local function test_auto_sync_notes()
         online = true
         plugin:onSyncNow()
         good = assert_contains(name .. " Sync now catches up", mock:get("notes/open.md"), "> five") and good
-        good = assert_contains(name .. " Sync now reports it", ui.shown[#ui.shown], "Note files pushed: 1") and good
+        good = assert_eq(name .. " Sync now finishes quietly", #ui.open, 0) and good
+        good = assert_contains(name .. " Sync now records state",
+            SyncEngine:new{ state_path = plugin.state_path }:load_state().last_result or "",
+            "note files pushed 1") and good
 
         -- No write access: explained once, then quiet until a sync succeeds.
         ui.shown = {}
@@ -2527,8 +2545,9 @@ local function test_dispatcher_action_and_gesture_sync()
         local handled = plugin:onGitHubSyncNow()
         good = assert_eq(name .. " returns true", handled, true) and good
         good = assert_eq(name .. " progress shown", ui.shown[1], "GitHub Sync\nChecking connection…") and good
-        good = assert_eq(name .. " result dialog open", #ui.open, 1) and good
-        good = assert_contains(name .. " downloaded 1", ui.open[1].text, "Downloaded: 1") and good
+        good = assert_eq(name .. " no result dialog on success", #ui.open, 0) and good
+        good = assert_eq(name .. " no toast on success", #ui.toasts, 0) and good
+        good = assert_contains(name .. " downloaded 1 in state", engine:load_state().last_result or "", "Downloaded 1") and good
         good = assert_eq(name .. " refreshed file browser", ui.refreshes, 1) and good
 
         -- Missing dispatcher module must not throw.
