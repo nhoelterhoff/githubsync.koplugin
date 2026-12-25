@@ -121,7 +121,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       KOREADER_VERSION: v2026.07.1
-      KOREADER_CACHE_DIR: ${{ runner.temp }}/koreader-cache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -134,7 +133,7 @@ jobs:
       - name: Cache KOReader Linux release
         uses: actions/cache@v4
         with:
-          path: ${{ env.KOREADER_CACHE_DIR }}
+          path: ~/.cache/githubsync-e2e/koreader
           key: koreader-linux-x86_64-${{ env.KOREADER_VERSION }}
 
       - name: Run headless KOReader E2E tests
