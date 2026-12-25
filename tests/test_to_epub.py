@@ -11,15 +11,19 @@ import re
 import shlex
 import shutil
 import smtplib
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import zipfile
+import zlib
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import format_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 from xml.etree import ElementTree as ET
@@ -1323,6 +1327,455 @@ class SetupKindleEmailSkillTests(unittest.TestCase):
                 self.assertEqual(payload["status"], "dry_run")
                 self.assertEqual(payload["to"], "reader@kindle.com")
                 self.assertEqual(payload["attachment_count"], 1)
+
+
+def _make_solid_png(width: int, height: int, gray: int = 128) -> bytes:
+    """Create a minimal valid 8-bit grayscale PNG using only Python stdlib."""
+    def _chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+    raw_rows = b"".join(b"\x00" + bytes([gray] * width) for _ in range(height))
+    idat = zlib.compress(raw_rows)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+class EinkImagesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.out_dir = self.root / "out"
+        self.chart_png = _make_solid_png(120, 80, gray=96)
+        self.pixel_png = _make_solid_png(1, 1, gray=255)
+        self.requests_seen: list[str] = []
+
+        chart_bytes = self.chart_png
+        pixel_bytes = self.pixel_png
+        seen = self.requests_seen
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                seen.append(self.path)
+                if self.path == "/chart.png":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(chart_bytes)))
+                    self.end_headers()
+                    self.wfile.write(chart_bytes)
+                elif self.path == "/pixel.png":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(pixel_bytes)))
+                    self.end_headers()
+                    self.wfile.write(pixel_bytes)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.base_url = f"http://127.0.0.1:{self.server.server_port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        self.tmp.cleanup()
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, dict]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = to_epub.main(argv)
+        return rc, json.loads(buf.getvalue())
+
+    def test_html_and_markdown_embed_images_skip_tracking_pixels_and_fallback_on_404(self) -> None:
+        html_file = self.root / "charts.html"
+        html_file.write_text(
+            f"""<!DOCTYPE html>
+            <html><head><title>Chart Report</title></head>
+            <body><article>
+              <p>Quarterly metrics are shown below for e-ink readers.</p>
+              <img src="{self.base_url}/chart.png" alt="Quarterly Revenue Chart" />
+              <img src="{self.base_url}/pixel.png" alt="Tracker" />
+              <img src="{self.base_url}/chart.png" width="10" height="10" alt="Spacer" />
+              <img src="{self.base_url}/missing.png" alt="System Diagram" />
+              <img src="{self.base_url}/missing2.png" />
+            </article></body></html>""",
+            encoding="utf-8",
+        )
+
+        rc, result = self._run_cli(["convert", str(html_file), "--out", str(self.out_dir)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["errors"], [])
+        epub_path = Path(result["converted"][0]["epub_path"])
+        content_xhtml = assert_valid_epub3(self, epub_path, "Chart Report")
+
+        # Valid chart embedded and rewritten; tracking pixel skipped; broken images fall back cleanly.
+        self.assertRegex(content_xhtml, r'<img src="images/img_[0-9a-f]{12}\.png" alt="Quarterly Revenue Chart"/>')
+        self.assertIn("[Figure: System Diagram — view online]", content_xhtml)
+        self.assertIn("[Figure: view online]", content_xhtml)
+        self.assertNotIn("Tracker", content_xhtml)
+        self.assertNotIn("Spacer", content_xhtml)
+
+        with zipfile.ZipFile(epub_path, "r") as zf:
+            names = set(zf.namelist())
+            img_entries = [n for n in names if n.startswith("OEBPS/images/")]
+            self.assertEqual(len(img_entries), 1, f"Expected exactly 1 embedded image, got {img_entries}")
+            opf_text = zf.read("OEBPS/content.opf").decode("utf-8")
+            rel_href = img_entries[0].removeprefix("OEBPS/")
+            self.assertIn(f'href="{rel_href}" media-type="image/png"', opf_text)
+            css_text = zf.read("OEBPS/style.css").decode("utf-8")
+            self.assertIn("display: block;", css_text)
+            self.assertIn("margin: 1em auto;", css_text)
+
+        # Markdown image syntax ![alt](url) also embeds images and falls back on 404.
+        md_file = self.root / "diagram.md"
+        md_file.write_text(
+            f"# Architecture Notes\n\n"
+            f"![Architecture Diagram]({self.base_url}/chart.png)\n\n"
+            f"![Missing Sketch]({self.base_url}/nope.png)\n",
+            encoding="utf-8",
+        )
+        rc_md, res_md = self._run_cli(["convert", str(md_file), "--out", str(self.out_dir)])
+        self.assertEqual(rc_md, 0)
+        md_epub = Path(res_md["converted"][0]["epub_path"])
+        md_xhtml = assert_valid_epub3(self, md_epub, "Architecture Notes")
+        self.assertRegex(md_xhtml, r'<img src="images/img_[0-9a-f]{12}\.png" alt="Architecture Diagram"/>')
+        self.assertIn("[Figure: Missing Sketch — view online]", md_xhtml)
+        with zipfile.ZipFile(md_epub, "r") as zf:
+            img_entries = [n for n in zf.namelist() if n.startswith("OEBPS/images/")]
+            self.assertEqual(len(img_entries), 1)
+
+    def test_no_images_flag_skips_remote_image_fetching(self) -> None:
+        self.requests_seen.clear()
+        md_file = self.root / "offline.md"
+        md_file.write_text(
+            f"# Offline Article\n\nIntro text.\n\n![Chart]({self.base_url}/chart.png)\n",
+            encoding="utf-8",
+        )
+        rc, result = self._run_cli([
+            "convert", str(md_file), "--out", str(self.out_dir), "--no-images",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.requests_seen, [])
+        epub_path = Path(result["converted"][0]["epub_path"])
+        content_xhtml = assert_valid_epub3(self, epub_path, "Offline Article")
+        self.assertNotIn("<img", content_xhtml)
+        with zipfile.ZipFile(epub_path, "r") as zf:
+            img_entries = [n for n in zf.namelist() if n.startswith("OEBPS/images/")]
+            self.assertEqual(img_entries, [])
+
+    def test_probe_image_stdlib_fallback_without_pillow(self) -> None:
+        with mock.patch.object(to_epub, "Image", None):
+            status, ext, mime, payload = to_epub._process_image_for_eink(self.chart_png)
+            self.assertEqual((status, ext, mime), ("ok", "png", "image/png"))
+            self.assertEqual(payload, self.chart_png)
+
+            skip_status, _, _, _ = to_epub._process_image_for_eink(self.pixel_png)
+            self.assertEqual(skip_status, "skip")
+
+            fail_status, _, _, _ = to_epub._process_image_for_eink(b"not an image")
+            self.assertEqual(fail_status, "fail")
+
+
+class EditorialAndIssueCoverTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.out_dir = self.root / "out"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, dict]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = to_epub.main(argv)
+        return rc, json.loads(buf.getvalue())
+
+    def test_editors_note_and_tldr_boxes_render_in_newspaper_and_single_epub(self) -> None:
+        manifest_path = self.root / "edition.json"
+        manifest = {
+            "editors_note": "From manifest: three essays on calm computing.",
+            "items": [
+                {
+                    "kind": "content",
+                    "title": "Lead Essay",
+                    "source": "Calm Review",
+                    "author": "Ada Lovelace",
+                    "format": "markdown",
+                    "tldr": "E-ink screens reward slower, more deliberate reading.",
+                    "body": " ".join(["calm"] * 460),
+                },
+                {
+                    "kind": "content",
+                    "title": "Second Essay",
+                    "source": "Systems Journal",
+                    "format": "text",
+                    "tldr": "Small composable tools age better than monoliths.",
+                    "body": " ".join(["systems"] * 690),
+                },
+            ],
+        }
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        # 1. Manifest editors_note + per-story tldr
+        rc, res = self._run_cli([
+            "convert",
+            "--manifest", str(manifest_path),
+            "--newspaper",
+            "--date", "2026-12-25",
+            "--out", str(self.out_dir),
+            "--no-images",
+        ])
+        self.assertEqual(rc, 0)
+        epub_path = Path(res["converted"][0]["epub_path"])
+        with zipfile.ZipFile(epub_path, "r") as zf:
+            front = zf.read("OEBPS/frontpage.xhtml").decode("utf-8")
+            ET.fromstring(front.encode("utf-8"))
+            self.assertIn('class="editors-note"', front)
+            self.assertIn("Editor's Note", front)
+            self.assertIn("From manifest: three essays on calm computing.", front)
+            self.assertLess(front.index('class="editors-note"'), front.index('class="edition-toc"'))
+
+            s1 = zf.read("OEBPS/story_01.xhtml").decode("utf-8")
+            ET.fromstring(s1.encode("utf-8"))
+            self.assertIn('class="tldr-box"', s1)
+            self.assertIn("TL;DR · 2 min read", s1)
+            self.assertIn("E-ink screens reward slower, more deliberate reading.", s1)
+            self.assertLess(s1.index('class="story-header"'), s1.index('class="tldr-box"'))
+
+            s2 = zf.read("OEBPS/story_02.xhtml").decode("utf-8")
+            ET.fromstring(s2.encode("utf-8"))
+            self.assertIn("TL;DR · 3 min read", s2)
+            self.assertIn("Small composable tools age better than monoliths.", s2)
+
+        # 2. CLI --editors-note overrides manifest editors_note
+        rc2, res2 = self._run_cli([
+            "convert",
+            "--manifest", str(manifest_path),
+            "--newspaper",
+            "--date", "2026-12-25",
+            "--editors-note", "CLI note overrides the manifest.",
+            "--out", str(self.root / "out2"),
+            "--no-images",
+        ])
+        self.assertEqual(rc2, 0)
+        with zipfile.ZipFile(Path(res2["converted"][0]["epub_path"]), "r") as zf:
+            front2 = zf.read("OEBPS/frontpage.xhtml").decode("utf-8")
+            self.assertIn("CLI note overrides the manifest.", front2)
+            self.assertNotIn("From manifest:", front2)
+
+        # 3. Single article with --tldr CLI flag
+        note = self.root / "single.md"
+        note.write_text("# Solo Dispatch\n\n" + " ".join(["word"] * 230), encoding="utf-8")
+        rc3, res3 = self._run_cli([
+            "convert",
+            str(note),
+            "--tldr", "A concise one-sentence takeaway.",
+            "--out", str(self.root / "out3"),
+            "--no-images",
+        ])
+        self.assertEqual(rc3, 0)
+        xhtml3 = assert_valid_epub3(self, Path(res3["converted"][0]["epub_path"]), "Solo Dispatch")
+        self.assertIn('class="tldr-box"', xhtml3)
+        self.assertIn("TL;DR · 1 min read", xhtml3)
+        self.assertIn("A concise one-sentence takeaway.", xhtml3)
+
+    def test_numbered_issue_cover_top_three_headlines_and_persistent_state(self) -> None:
+        articles = [
+            {"title": "Lead Story on Paper Screens", "source": "E-Ink Times", "author": "Ada", "word_count": 920},
+            {"title": "Second Story About Quiet Tools", "source": "Calm Weekly", "word_count": 690},
+            {"title": "Third Story on Local First Software", "source": "Craft Press", "word_count": 460},
+            {"title": "Fourth Story Inside the Issue", "source": "Deep Digest", "word_count": 230},
+        ]
+        svg = to_epub.generate_newspaper_cover_svg(
+            "The Daily Edition",
+            articles,
+            date="2026-12-25",
+            issue_number=42,
+        )
+        ET.fromstring(svg.encode("utf-8"))
+        self.assertIn("THE DAILY EDITION", svg)
+        self.assertIn("NO. 42 · FRIDAY, DECEMBER 25, 2026 · 4 STORIES · 10 MIN", svg)
+        self.assertIn("Lead Story on Paper Screens", svg)
+        self.assertIn("Second Story About Quiet Tools", svg)
+        self.assertIn("Third Story on Local First", svg)
+        self.assertIn("Software", svg)
+        self.assertNotIn("Fourth Story Inside the Issue", svg)
+        self.assertIn("+ 1 MORE STORY INSIDE", svg)
+
+        # Persistent issue_number tracking via prepare -> record -> state -> next prepare
+        state_file = self.root / "sent.json"
+        m1 = self.root / "day1.json"
+        m1.write_text(json.dumps({
+            "items": [{"kind": "content", "title": "Day One Story", "format": "text", "body": "Hello day one.", "url": "https://example.com/d1"}]
+        }), encoding="utf-8")
+
+        rc1, prep1 = self._run_cli([
+            "prepare", "--manifest", str(m1), "--state", str(state_file),
+            "--out-dir", str(self.root / "p1"), "--newspaper", "--date", "2026-12-25", "--no-images",
+        ])
+        self.assertEqual(rc1, 0)
+        self.assertEqual(prep1["ready"][0]["issue_number"], 1)
+
+        rc_rec, rec1 = self._run_cli([
+            "record", "--prepared", prep1["prepared_file"], "--state", str(state_file), "--tz", "UTC",
+        ])
+        self.assertEqual(rc_rec, 0)
+        self.assertEqual(rec1["issue_number"], 1)
+
+        rc_st, st1 = self._run_cli(["state", "--state", str(state_file)])
+        self.assertEqual(rc_st, 0)
+        self.assertEqual(st1["issue_number"], 1)
+
+        m2 = self.root / "day2.json"
+        m2.write_text(json.dumps({
+            "items": [{"kind": "content", "title": "Day Two Story", "format": "text", "body": "Hello day two.", "url": "https://example.com/d2"}]
+        }), encoding="utf-8")
+        rc2, prep2 = self._run_cli([
+            "prepare", "--manifest", str(m2), "--state", str(state_file),
+            "--out-dir", str(self.root / "p2"), "--newspaper", "--date", "2026-12-26", "--no-images",
+        ])
+        self.assertEqual(rc2, 0)
+        self.assertEqual(prep2["ready"][0]["issue_number"], 2)
+        with zipfile.ZipFile(Path(prep2["ready"][0]["epub_path"]), "r") as zf:
+            front = zf.read("OEBPS/frontpage.xhtml").decode("utf-8")
+            self.assertIn("No. 2", front)
+
+
+class SundayLongreadEditionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.state_file = self.root / "sent.json"
+        self.queue_file = self.root / "sunday_queue.json"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, dict]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = to_epub.main(argv)
+        return rc, json.loads(buf.getvalue())
+
+    def test_hold_longreads_dedupes_queue_and_sunday_edition_builds_and_clears(self) -> None:
+        short_body = " ".join(["morning"] * 500)  # ~2 min
+        long_body = " ".join(["longread"] * 4500)  # > 20 min at 220 wpm (4400 words)
+
+        manifest_path = self.root / "weekday.json"
+        manifest_path.write_text(json.dumps({
+            "items": [
+                {
+                    "kind": "content",
+                    "title": "Quick Morning Brief",
+                    "source": "Daily Desk",
+                    "format": "text",
+                    "body": short_body,
+                    "url": "https://example.com/brief",
+                },
+                {
+                    "kind": "content",
+                    "title": "The Deep History of Paper",
+                    "source": "Longform Quarterly",
+                    "format": "text",
+                    "tldr": "Two millennia of paper-making shaped modern reading.",
+                    "body": long_body,
+                    "url": "https://example.com/paper-history",
+                },
+            ]
+        }), encoding="utf-8")
+
+        # 1. Weekday prepare with --hold-longreads holds the 4500-word essay and bundles the short one.
+        rc, prep = self._run_cli([
+            "prepare",
+            "--manifest", str(manifest_path),
+            "--state", str(self.state_file),
+            "--out-dir", str(self.root / "weekday_out"),
+            "--newspaper",
+            "--date", "2026-12-25",
+            "--hold-longreads",
+            "--longread-minutes", "20",
+            "--sunday-queue", str(self.queue_file),
+            "--no-images",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(prep["ready"]), 1)
+        self.assertEqual(prep["ready"][0]["stories"], ["Quick Morning Brief"])
+        self.assertEqual(len(prep["held_for_sunday"]), 1)
+        self.assertEqual(prep["held_for_sunday"][0]["title"], "The Deep History of Paper")
+
+        queued = json.loads(self.queue_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(queued["items"]), 1)
+
+        # 2. Running again with the same longread deduplicates by URL/title in sunday_queue.json.
+        rc_dup, prep_dup = self._run_cli([
+            "prepare",
+            "--manifest", str(manifest_path),
+            "--state", str(self.state_file),
+            "--out-dir", str(self.root / "weekday_out2"),
+            "--newspaper",
+            "--date", "2026-12-26",
+            "--hold-longreads",
+            "--sunday-queue", str(self.queue_file),
+            "--no-images",
+        ])
+        self.assertEqual(rc_dup, 0)
+        self.assertEqual(prep_dup["held_for_sunday"], [])
+        self.assertEqual(len(json.loads(self.queue_file.read_text(encoding="utf-8"))["items"]), 1)
+
+        # 3. Sunday dry-run builds '2026-12-27 — The Sunday Edition.epub' without clearing queue.
+        rc_dry, sun_dry = self._run_cli([
+            "prepare",
+            "--state", str(self.state_file),
+            "--out-dir", str(self.root / "sunday_dry"),
+            "--sunday",
+            "--date", "2026-12-27",
+            "--sunday-queue", str(self.queue_file),
+            "--issue-number", "7",
+            "--dry-run",
+            "--no-images",
+        ])
+        self.assertEqual(rc_dry, 0)
+        self.assertEqual(len(sun_dry["ready"]), 1)
+        dry_epub = Path(sun_dry["ready"][0]["epub_path"])
+        self.assertEqual(dry_epub.name, "2026-12-27 — The Sunday Edition.epub")
+        self.assertEqual(len(json.loads(self.queue_file.read_text(encoding="utf-8"))["items"]), 1)
+
+        # 4. Real Sunday run builds the EPUB, renders THE SUNDAY EDITION cover, and clears the queue.
+        rc_sun, sun = self._run_cli([
+            "prepare",
+            "--state", str(self.state_file),
+            "--out-dir", str(self.root / "sunday_out"),
+            "--sunday",
+            "--date", "2026-12-27",
+            "--sunday-queue", str(self.queue_file),
+            "--issue-number", "7",
+            "--no-images",
+        ])
+        self.assertEqual(rc_sun, 0)
+        sun_epub = Path(sun["ready"][0]["epub_path"])
+        self.assertEqual(sun_epub.name, "2026-12-27 — The Sunday Edition.epub")
+        self.assertEqual(sun["ready"][0]["stories"], ["The Deep History of Paper"])
+        self.assertEqual(json.loads(self.queue_file.read_text(encoding="utf-8"))["items"], [])
+
+        with zipfile.ZipFile(sun_epub, "r") as zf:
+            front = zf.read("OEBPS/frontpage.xhtml").decode("utf-8")
+            self.assertIn("The Sunday Edition", front)
+            self.assertIn("No. 7", front)
+            story1 = zf.read("OEBPS/story_01.xhtml").decode("utf-8")
+            self.assertIn("Two millennia of paper-making shaped modern reading.", story1)
+            if "OEBPS/cover.svg" in zf.namelist():
+                cover_svg = zf.read("OEBPS/cover.svg").decode("utf-8")
+                self.assertIn("THE SUNDAY EDITION", cover_svg)
+                self.assertIn("NO. 7", cover_svg)
+                self.assertIn("E-INK SUNDAY EDITION", cover_svg)
 
 
 if __name__ == "__main__":

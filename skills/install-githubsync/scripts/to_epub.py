@@ -17,6 +17,7 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import html
 import io
@@ -29,6 +30,8 @@ import ssl
 import sys
 import tempfile
 import textwrap
+import urllib.error
+import urllib.request
 import uuid
 import zipfile
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -41,11 +44,13 @@ from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 except ImportError:
     Image = None  # type: ignore[assignment]
     ImageDraw = None  # type: ignore[assignment]
+    ImageFilter = None  # type: ignore[assignment]
     ImageFont = None  # type: ignore[assignment]
+    ImageOps = None  # type: ignore[assignment]
 
 _MISSING_DEPS: list[str] = []
 
@@ -68,6 +73,16 @@ except ImportError:
 DEFAULT_STATE_FILE = Path("sent.json")
 DEFAULT_OUT_DIR = Path("out")
 DEFAULT_PREPARED_FILE = DEFAULT_OUT_DIR / "prepared.json"
+DEFAULT_SUNDAY_QUEUE = Path("sunday_queue.json")
+
+IMAGE_FETCH_TIMEOUT = 10
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MIN_IMAGE_DIM = 60
+MAX_IMAGE_WIDTH = 1000
+MAX_IMAGE_HEIGHT = 1400
+
+LONGREAD_WPM = 220
+DEFAULT_LONGREAD_MINUTES = 20
 
 DEFAULT_RSS_LIMIT = 10
 RSS_FULL_TEXT_MIN_WORDS = 250  # shorter feed bodies are treated as excerpts
@@ -265,9 +280,67 @@ hr {
   border-top: 1px solid #666;
   margin: 1.5em 0;
 }
-img, svg {
+img {
   max-width: 100%;
   height: auto;
+  display: block;
+  margin: 1em auto;
+}
+svg {
+  max-width: 100%;
+  height: auto;
+}
+.figure-fallback {
+  display: block;
+  font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  font-size: 0.85em;
+  font-style: italic;
+  color: #444;
+  border: 1px dashed #888;
+  padding: 0.45em 0.7em;
+  margin: 0.9em 0;
+}
+.editors-note {
+  border: 2px solid #111;
+  border-top: 4px solid #111;
+  background-color: #f7f7f7;
+  padding: 0.85em 1.05em;
+  margin: 0 0 1.25em 0;
+  page-break-inside: avoid;
+}
+.editors-note-label {
+  font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  font-size: 0.78em;
+  font-weight: bold;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #111;
+  margin: 0 0 0.4em 0;
+}
+.editors-note p:last-child {
+  margin-bottom: 0;
+}
+.tldr-box {
+  border: 1.5px solid #111;
+  border-left: 5px solid #111;
+  background-color: #f7f7f7;
+  padding: 0.7em 0.95em;
+  margin: 0 0 1.25em 0;
+  page-break-inside: avoid;
+}
+.tldr-header {
+  font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  font-size: 0.76em;
+  font-weight: bold;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #111;
+  margin: 0 0 0.35em 0;
+}
+.tldr-text {
+  margin: 0;
+  font-size: 0.95em;
+  line-height: 1.48;
 }
 figure {
   margin: 1.1em 0;
@@ -311,6 +384,7 @@ a {
   max-width: 100%;
   max-height: 98vh;
   height: auto;
+  margin: 0 auto;
 }
 """
 
@@ -581,7 +655,229 @@ def _escape_text(val: str) -> str:
     return html.escape(clean_xml_text(val), quote=False)
 
 
-def serialize_clean_xhtml(node: Tag | NavigableString, base_url: str | None = None) -> str:
+# ---------------------------------------------------------------------------
+# E-ink image downloading, probing & grayscale conversion
+# ---------------------------------------------------------------------------
+
+
+def _probe_image_format_and_size(data: bytes) -> tuple[str, int, int] | None:
+    """Pure-stdlib PNG/JPEG header parser returning (format, width, height) or None."""
+    if not data:
+        return None
+    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        w = int.from_bytes(data[16:20], "big")
+        h = int.from_bytes(data[20:24], "big")
+        if w > 0 and h > 0:
+            return "png", w, h
+        return None
+    if len(data) >= 4 and data[:2] == b"\xff\xd8":
+        i = 2
+        n = len(data)
+        while i + 3 < n:
+            while i < n and data[i] != 0xFF:
+                i += 1
+            while i < n and data[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = data[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if i + 2 > n:
+                break
+            seg_len = int.from_bytes(data[i : i + 2], "big")
+            if seg_len < 2 or i + seg_len > n:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if seg_len >= 7:
+                    h = int.from_bytes(data[i + 3 : i + 5], "big")
+                    w = int.from_bytes(data[i + 5 : i + 7], "big")
+                    if w > 0 and h > 0:
+                        return "jpeg", w, h
+                break
+            i += seg_len
+    return None
+
+
+def _download_image_bytes(
+    url: str,
+    *,
+    timeout: int = IMAGE_FETCH_TIMEOUT,
+    max_bytes: int = MAX_IMAGE_BYTES,
+) -> bytes | None:
+    """Download remote image bytes with a safe timeout and size cap (requests or stdlib urllib)."""
+    if not url or not url.lower().startswith(("http://", "https://")):
+        return None
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "image/png,image/jpeg,image/webp,image/*;q=0.8,*/*;q=0.5",
+    }
+    if requests is not None:
+        try:
+            with requests.get(url, headers=headers, timeout=timeout, allow_redirects=True, stream=True) as resp:
+                if resp.status_code >= 400:
+                    return None
+                raw = bytearray()
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    raw.extend(chunk)
+                    if len(raw) > max_bytes:
+                        return None
+                return bytes(raw)
+        except Exception:
+            return None
+
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) >= 400:
+                return None
+            raw = bytearray()
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                if len(raw) > max_bytes:
+                    return None
+            return bytes(raw)
+    except Exception:
+        return None
+
+
+def _process_image_for_eink(raw_bytes: bytes) -> tuple[str, str | None, str | None, bytes | None]:
+    """Convert/validate raw image bytes for e-ink embedding.
+
+    Returns (status, ext, media_type, payload) where status is:
+      - "ok": valid image ready to embed
+      - "skip": tiny tracking pixel / spacer (< MIN_IMAGE_DIM)
+      - "fail": unreadable or unsupported format
+    """
+    if not raw_bytes:
+        return "fail", None, None, None
+
+    if Image is not None:
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as opened:
+                orig_fmt = (opened.format or "").upper()
+                w, h = opened.size
+                if w < MIN_IMAGE_DIM or h < MIN_IMAGE_DIM:
+                    return "skip", None, None, None
+                if opened.mode in ("RGBA", "LA") or (
+                    opened.mode == "P" and "transparency" in opened.info
+                ):
+                    rgba = opened.convert("RGBA")
+                    bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    bg.alpha_composite(rgba)
+                    gray = bg.convert("L")
+                else:
+                    gray = opened.convert("L")
+                if w > MAX_IMAGE_WIDTH or h > MAX_IMAGE_HEIGHT:
+                    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
+                    gray.thumbnail((MAX_IMAGE_WIDTH, MAX_IMAGE_HEIGHT), resample)
+                if ImageOps is not None:
+                    gray = ImageOps.autocontrast(gray, cutoff=1)
+                if ImageFilter is not None:
+                    gray = gray.filter(ImageFilter.SHARPEN)
+                buf = io.BytesIO()
+                if orig_fmt == "JPEG":
+                    gray.save(buf, format="JPEG", quality=85, optimize=True)
+                    return "ok", "jpg", "image/jpeg", buf.getvalue()
+                gray.save(buf, format="PNG", optimize=True)
+                return "ok", "png", "image/png", buf.getvalue()
+        except Exception:
+            return "fail", None, None, None
+
+    probed = _probe_image_format_and_size(raw_bytes)
+    if probed is None:
+        return "fail", None, None, None
+    fmt, w, h = probed
+    if w < MIN_IMAGE_DIM or h < MIN_IMAGE_DIM:
+        return "skip", None, None, None
+    if fmt == "png":
+        return "ok", "png", "image/png", raw_bytes
+    return "ok", "jpg", "image/jpeg", raw_bytes
+
+
+def _format_figure_fallback(alt: str = "") -> str:
+    cleaned = re.sub(r"\s+", " ", (alt or "").strip())
+    if cleaned:
+        return f'<span class="figure-fallback">[Figure: {_escape_text(cleaned)} — view online]</span>'
+    return '<span class="figure-fallback">[Figure: view online]</span>'
+
+
+def _parse_int_attr(val: Any) -> int | None:
+    if val is None:
+        return None
+    m = re.match(r"^\s*(\d+)", str(val))
+    return int(m.group(1)) if m else None
+
+
+class ImageCollector:
+    """Downloads, e-ink-optimizes, and deduplicates embedded EPUB images."""
+
+    def __init__(self, *, enabled: bool = True, timeout: int = IMAGE_FETCH_TIMEOUT):
+        self.enabled = enabled
+        self.timeout = max(1, min(int(timeout), IMAGE_FETCH_TIMEOUT))
+        self.images: dict[str, dict[str, Any]] = {}
+        self._url_cache: dict[str, tuple[str, str | None]] = {}
+
+    def fetch(self, url: str) -> tuple[str, str | None]:
+        """Return (status, relative_href) where status is 'ok', 'skip', or 'fail'."""
+        if not self.enabled:
+            return "skip", None
+        clean_url = (url or "").strip()
+        if not clean_url.lower().startswith(("http://", "https://")):
+            return "skip", None
+        if clean_url in self._url_cache:
+            return self._url_cache[clean_url]
+
+        raw = _download_image_bytes(clean_url, timeout=self.timeout)
+        if raw is None:
+            self._url_cache[clean_url] = ("fail", None)
+            return "fail", None
+
+        status, ext, media_type, payload = _process_image_for_eink(raw)
+        if status != "ok" or not ext or not media_type or payload is None:
+            self._url_cache[clean_url] = (status, None)
+            return status, None
+
+        digest = hashlib.sha256(payload).hexdigest()[:12]
+        img_id = f"img_{digest}"
+        href = f"images/{img_id}.{ext}"
+        if href not in self.images:
+            self.images[href] = {
+                "id": img_id,
+                "href": href,
+                "media_type": media_type,
+                "data": payload,
+            }
+        self._url_cache[clean_url] = ("ok", href)
+        return "ok", href
+
+    def list_images(self) -> list[dict[str, Any]]:
+        return list(self.images.values())
+
+
+def _extract_img_src(node: Tag, base_url: str | None) -> str:
+    for attr in ("src", "data-src", "data-original", "data-lazy-src"):
+        val = (node.get(attr) or "").strip()
+        if not val or val.lower().startswith("data:"):
+            continue
+        if base_url:
+            val = urljoin(base_url, val)
+        if val.lower().startswith(("http://", "https://")):
+            return val
+    return ""
+
+
+def serialize_clean_xhtml(
+    node: Tag | NavigableString,
+    base_url: str | None = None,
+    image_collector: ImageCollector | None = None,
+) -> str:
     """Recursively serialize a BeautifulSoup subtree into strict, clean XHTML."""
     if isinstance(node, Comment):
         return ""
@@ -591,13 +887,36 @@ def serialize_clean_xhtml(node: Tag | NavigableString, base_url: str | None = No
         return ""
 
     name = (node.name or "").lower()
-    if name in NOISE_TAGS or name in {"img", "picture", "source", "video", "audio", "object", "embed"}:
+    if name in NOISE_TAGS or name in {"source", "video", "audio", "object", "embed"}:
         return ""
+
+    if name == "img":
+        if image_collector is None or not image_collector.enabled:
+            return ""
+        if node.get("role") == "presentation" or node.get("aria-hidden") == "true":
+            return ""
+        w_attr = _parse_int_attr(node.get("width"))
+        h_attr = _parse_int_attr(node.get("height"))
+        if (w_attr is not None and w_attr < MIN_IMAGE_DIM) or (h_attr is not None and h_attr < MIN_IMAGE_DIM):
+            return ""
+        src = _extract_img_src(node, base_url)
+        if not src:
+            return ""
+        alt = (node.get("alt") or "").strip()
+        status, href = image_collector.fetch(src)
+        if status == "ok" and href:
+            return f'<img src="{_escape_attr(href)}" alt="{_escape_attr(alt)}"/>'
+        if status == "skip":
+            return ""
+        return _format_figure_fallback(alt)
 
     if name in VOID_TAGS:
         return f"<{name}/>"
 
-    children_html = "".join(serialize_clean_xhtml(child, base_url) for child in node.children)
+    children_html = "".join(
+        serialize_clean_xhtml(child, base_url, image_collector=image_collector)
+        for child in node.children
+    )
 
     if name not in ALLOWED_TAGS:
         return children_html
@@ -623,21 +942,28 @@ def serialize_clean_xhtml(node: Tag | NavigableString, base_url: str | None = No
     return f"<{name}>{children_html}</{name}>"
 
 
-def sanitize_html_fragment(raw_html: str, base_url: str | None = None) -> tuple[str, int]:
+def sanitize_html_fragment(
+    raw_html: str,
+    base_url: str | None = None,
+    image_collector: ImageCollector | None = None,
+) -> tuple[str, int]:
     """Parse an HTML fragment and return (strict_xhtml_body, word_count)."""
     soup = _make_soup(raw_html)
     body = soup.body or soup
     for tag in body.find_all(list(NOISE_TAGS)):
         tag.decompose()
-    xhtml = serialize_clean_xhtml(body, base_url=base_url)
+    xhtml = serialize_clean_xhtml(body, base_url=base_url, image_collector=image_collector)
     xhtml = re.sub(r"\n{3,}", "\n\n", xhtml).strip()
     plain = _make_soup(xhtml).get_text(" ", strip=True)
     word_count = len(plain.split())
     return xhtml, word_count
 
 
-def _format_inline_md(text: str) -> str:
-    """Convert inline Markdown (code, links, bold, italic, strike) to strict XHTML."""
+def _format_inline_md(
+    text: str,
+    image_collector: ImageCollector | None = None,
+) -> str:
+    """Convert inline Markdown (code, images, links, bold, italic, strike) to strict XHTML."""
     code_slots: list[str] = []
 
     def _repl_code(m: re.Match[str]) -> str:
@@ -646,6 +972,28 @@ def _format_inline_md(text: str) -> str:
         return f"\ue000CODE{idx}\ue001"
 
     text = INLINE_CODE_RE.sub(_repl_code, text)
+
+    img_slots: list[str] = []
+
+    def _repl_img(m: re.Match[str]) -> str:
+        alt = m.group(1).strip()
+        src = m.group(2).strip()
+        if image_collector is None or not image_collector.enabled:
+            return ""
+        if not src.lower().startswith(("http://", "https://")):
+            return ""
+        status, href = image_collector.fetch(src)
+        if status == "ok" and href:
+            idx = len(img_slots)
+            img_slots.append(f'<img src="{_escape_attr(href)}" alt="{_escape_attr(alt)}"/>')
+            return f"\ue000IMG{idx}\ue001"
+        if status == "skip":
+            return ""
+        idx = len(img_slots)
+        img_slots.append(_format_figure_fallback(alt))
+        return f"\ue000IMG{idx}\ue001"
+
+    text = re.sub(r"!\[([^\]]*)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)", _repl_img, text)
 
     link_slots: list[str] = []
 
@@ -668,6 +1016,8 @@ def _format_inline_md(text: str) -> str:
     text = re.sub(r"(?<!\w)_([^_]+)_(?!\w)", r"<em>\1</em>", text)
     text = re.sub(r"~~(.+?)~~", r"<s>\1</s>", text)
 
+    for idx, val in enumerate(img_slots):
+        text = text.replace(f"\ue000IMG{idx}\ue001", val)
     for idx, val in enumerate(link_slots):
         text = text.replace(f"\ue000LINK{idx}\ue001", val)
     for idx, val in enumerate(code_slots):
@@ -716,7 +1066,11 @@ def _extract_leading_md_title(md: str) -> tuple[str, str]:
     return "", md
 
 
-def markdown_to_xhtml(md: str) -> tuple[str, int]:
+def markdown_to_xhtml(
+    md: str,
+    *,
+    image_collector: ImageCollector | None = None,
+) -> tuple[str, int]:
     """Convert Markdown text to clean, strict XHTML."""
     lines = clean_xml_text(md).replace("\r\n", "\n").replace("\r", "\n").split("\n")
     out: list[str] = []
@@ -750,7 +1104,10 @@ def markdown_to_xhtml(md: str) -> tuple[str, int]:
         m_head = re.match(r"^(#{1,6})\s+(.*)$", stripped)
         if m_head:
             level = len(m_head.group(1))
-            content = _format_inline_md(m_head.group(2).strip().rstrip("#").strip())
+            content = _format_inline_md(
+                m_head.group(2).strip().rstrip("#").strip(),
+                image_collector=image_collector,
+            )
             out.append(f"<h{level}>{content}</h{level}>")
             i += 1
             continue
@@ -760,7 +1117,7 @@ def markdown_to_xhtml(md: str) -> tuple[str, int]:
             while i < n and lines[i].strip().startswith(">"):
                 bq_lines.append(re.sub(r"^>\s?", "", lines[i].strip()))
                 i += 1
-            inner_html, _ = markdown_to_xhtml("\n".join(bq_lines))
+            inner_html, _ = markdown_to_xhtml("\n".join(bq_lines), image_collector=image_collector)
             out.append(f"<blockquote>{inner_html}</blockquote>")
             continue
 
@@ -768,7 +1125,7 @@ def markdown_to_xhtml(md: str) -> tuple[str, int]:
             items: list[str] = []
             while i < n and re.match(r"^[-*+]\s+", lines[i].strip()):
                 item_text = re.sub(r"^[-*+]\s+", "", lines[i].strip())
-                items.append(f"<li>{_format_inline_md(item_text)}</li>")
+                items.append(f"<li>{_format_inline_md(item_text, image_collector=image_collector)}</li>")
                 i += 1
             out.append("<ul>\n" + "\n".join(items) + "\n</ul>")
             continue
@@ -777,7 +1134,7 @@ def markdown_to_xhtml(md: str) -> tuple[str, int]:
             items = []
             while i < n and re.match(r"^\d+[.)]\s+", lines[i].strip()):
                 item_text = re.sub(r"^\d+[.)]\s+", "", lines[i].strip())
-                items.append(f"<li>{_format_inline_md(item_text)}</li>")
+                items.append(f"<li>{_format_inline_md(item_text, image_collector=image_collector)}</li>")
                 i += 1
             out.append("<ol>\n" + "\n".join(items) + "\n</ol>")
             continue
@@ -798,7 +1155,9 @@ def markdown_to_xhtml(md: str) -> tuple[str, int]:
                 break
             para_lines.append(cur)
             i += 1
-        out.append(f"<p>{_format_inline_md(' '.join(para_lines))}</p>")
+        rendered = _format_inline_md(" ".join(para_lines), image_collector=image_collector).strip()
+        if rendered:
+            out.append(f"<p>{rendered}</p>")
 
     xhtml = "\n".join(out)
     plain = _make_soup(xhtml).get_text(" ", strip=True)
@@ -937,7 +1296,12 @@ def _score_container(tag: Tag) -> float:
     return (p_text + 0.25 * total_text) * (1.0 - min(link_density, 0.85)) * bonus
 
 
-def extract_article_from_html(raw_html: str, url: str = "") -> dict[str, Any]:
+def extract_article_from_html(
+    raw_html: str,
+    url: str = "",
+    *,
+    image_collector: ImageCollector | None = None,
+) -> dict[str, Any]:
     soup = _make_soup(raw_html)
     meta = _extract_page_metadata(soup, url)
 
@@ -993,7 +1357,7 @@ def extract_article_from_html(raw_html: str, url: str = "") -> dict[str, Any]:
         if normalize_title(first_h1.get_text(" ", strip=True)) == normalize_title(meta["title"]):
             first_h1.decompose()
 
-    xhtml = serialize_clean_xhtml(target, base_url=url or None)
+    xhtml = serialize_clean_xhtml(target, base_url=url or None, image_collector=image_collector)
     xhtml = re.sub(r"\n{3,}", "\n\n", xhtml).strip()
     plain = _make_soup(xhtml).get_text(" ", strip=True)
     word_count = len(plain.split())
@@ -1006,6 +1370,7 @@ def extract_article_from_html(raw_html: str, url: str = "") -> dict[str, Any]:
         "body_xhtml": xhtml,
         "plain_text": plain,
         "word_count": word_count,
+        "images": image_collector.list_images() if image_collector is not None else [],
     }
 
 
@@ -1019,6 +1384,8 @@ def fetch_url_article(
     url: str,
     timeout: int = 25,
     max_bytes: int = 10 * 1024 * 1024,
+    *,
+    image_collector: ImageCollector | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Fetch a URL and extract readable article content. Returns (article_dict, error_reason)."""
     _ensure_dependencies(require_requests=True)
@@ -1053,7 +1420,7 @@ def fetch_url_article(
     except requests.RequestException as exc:
         return None, f"Fetch error: {exc.__class__.__name__}: {exc}"
 
-    article = extract_article_from_html(raw_text, final_url)
+    article = extract_article_from_html(raw_text, final_url, image_collector=image_collector)
     return article, None
 
 
@@ -1500,13 +1867,34 @@ def generate_article_cover_svg(
     return svg
 
 
+def _format_issue_bar(
+    *,
+    date: str = "",
+    story_count: int = 0,
+    total_words: int = 0,
+    issue_number: int | None = None,
+) -> str:
+    """Format the newspaper cover issue bar: NO. N · DATE · X STORIES · Y MIN."""
+    parts: list[str] = []
+    if issue_number is not None and issue_number > 0:
+        parts.append(f"NO. {issue_number}")
+    date_part = format_display_date(date).upper() if date else "SPECIAL EDITION"
+    parts.append(date_part)
+    story_label = "1 STORY" if story_count == 1 else f"{story_count} STORIES"
+    parts.append(story_label)
+    total_min = estimate_reading_time_minutes(total_words)
+    parts.append(f"{total_min} MIN")
+    return " · ".join(parts)
+
+
 def generate_newspaper_cover_svg(
     masthead: str,
     articles: list[dict[str, Any]],
     *,
     date: str = "",
+    issue_number: int | None = None,
 ) -> str:
-    """Generate a crisp monochrome newspaper front-page SVG cover for a Daily Edition."""
+    """Generate a crisp folded-newspaper monochrome SVG cover (sleep-screen ready)."""
     masthead_clean = re.sub(r"\s+", " ", (masthead or "The Daily Edition").strip()).upper()
     if len(masthead_clean) <= 18:
         masthead_size = 76
@@ -1517,27 +1905,34 @@ def generate_newspaper_cover_svg(
 
     total_words = sum(int(a.get("word_count") or 0) for a in articles)
     story_count = len(articles)
-    story_label = "1 STORY" if story_count == 1 else f"{story_count} STORIES"
-    dateline_left = _truncate_text(format_display_date(date).upper() if date else "SPECIAL EDITION", 36)
-    dateline_right = f"{story_label} · {format_reading_time(total_words).upper()}"
+    issue_bar = _truncate_text(
+        _format_issue_bar(
+            date=date,
+            story_count=story_count,
+            total_words=total_words,
+            issue_number=issue_number,
+        ),
+        74,
+    )
+    colophon = "E-INK SUNDAY EDITION" if "SUNDAY" in masthead_clean else "E-INK DAILY EDITION"
 
     body_parts: list[str] = []
 
     if articles:
         lead = articles[0]
-        lead_source = _truncate_text(str(lead.get("source") or "FEATURED").upper(), 36)
+        lead_source = _truncate_text(str(lead.get("source") or "LEAD STORY").upper(), 36)
         lead_read = format_reading_time(int(lead.get("word_count") or 0)).upper()
-        lead_lines = _wrap_lines(str(lead.get("title") or "Untitled"), 26, max_lines=3)
+        lead_lines = _wrap_lines(str(lead.get("title") or "Untitled"), 28, max_lines=3)
         body_parts.append(
             f'  <text x="100" y="340" font-family="Helvetica, Arial, sans-serif" font-size="24" '
             f'font-weight="bold" letter-spacing="2" fill="#333333">'
-            f'{_escape_text(f"LEAD STORY · {lead_source} · {lead_read}")}</text>'
+            f'{_escape_text(f"01 · {lead_source} · {lead_read}")}</text>'
         )
-        y = 415
+        y = 418
         for line in lead_lines:
             body_parts.append(
                 f'  <text x="100" y="{y}" font-family="Georgia, \'Times New Roman\', serif" '
-                f'font-size="58" font-weight="bold" fill="#000000">{_escape_text(line)}</text>'
+                f'font-size="56" font-weight="bold" fill="#000000">{_escape_text(line)}</text>'
             )
             y += 70
         lead_author = str(lead.get("author") or "").strip()
@@ -1547,53 +1942,55 @@ def generate_newspaper_cover_svg(
                 f'font-size="30" font-style="italic" fill="#333333">'
                 f'{_escape_text(_truncate_text(f"By {lead_author}", 54))}</text>'
             )
-            y += 46
+            y += 48
 
-        rule_y = max(y + 18, 600)
+        rule_y = max(y + 24, 650)
         body_parts.append(
             f'  <line x1="100" y1="{rule_y}" x2="1100" y2="{rule_y}" stroke="#000000" stroke-width="3"/>'
         )
         body_parts.append(
-            f'  <text x="100" y="{rule_y + 50}" font-family="Helvetica, Arial, sans-serif" font-size="24" '
+            f'  <text x="100" y="{rule_y + 48}" font-family="Helvetica, Arial, sans-serif" font-size="24" '
             f'font-weight="bold" letter-spacing="3" fill="#000000">IN THIS EDITION</text>'
         )
 
-        list_y = rule_y + 104
-        max_rows = 6
-        shown = articles[:max_rows]
-        for idx, art in enumerate(shown, start=1):
-            num = f"{idx:02d}"
-            art_title = _truncate_text(str(art.get("title") or "Untitled"), 52)
+        list_y = rule_y + 110
+        secondary = articles[1:3]
+        for offset, art in enumerate(secondary, start=2):
+            num = f"{offset:02d}"
+            headline_lines = _wrap_lines(str(art.get("title") or "Untitled"), 32, max_lines=2)
             art_src = str(art.get("source") or "").strip()
             art_read = format_reading_time(int(art.get("word_count") or 0))
-            meta_txt = f"{art_src} · {art_read}" if art_src else art_read
-            meta_txt = _truncate_text(meta_txt, 60)
+            meta_txt = _truncate_text(f"{art_src} · {art_read}" if art_src else art_read, 58)
 
             body_parts.append(
                 f'  <text x="100" y="{list_y}" font-family="Helvetica, Arial, sans-serif" '
-                f'font-size="28" font-weight="bold" fill="#000000">{num}</text>'
+                f'font-size="30" font-weight="bold" fill="#000000">{num}</text>'
             )
-            body_parts.append(
-                f'  <text x="160" y="{list_y}" font-family="Georgia, \'Times New Roman\', serif" '
-                f'font-size="31" font-weight="bold" fill="#000000">{_escape_text(art_title)}</text>'
-            )
-            body_parts.append(
-                f'  <text x="160" y="{list_y + 34}" font-family="Helvetica, Arial, sans-serif" '
-                f'font-size="22" fill="#444444">{_escape_text(meta_txt)}</text>'
-            )
-            if idx < len(shown):
+            hy = list_y
+            for hline in headline_lines:
                 body_parts.append(
-                    f'  <line x1="160" y1="{list_y + 56}" x2="1100" y2="{list_y + 56}" '
-                    f'stroke="#999999" stroke-width="1"/>'
+                    f'  <text x="168" y="{hy}" font-family="Georgia, \'Times New Roman\', serif" '
+                    f'font-size="40" font-weight="bold" fill="#000000">{_escape_text(hline)}</text>'
                 )
-            list_y += 98
-
-        remaining = len(articles) - len(shown)
-        if remaining > 0:
-            more_label = "+ 1 more story inside" if remaining == 1 else f"+ {remaining} more stories inside"
+                hy += 50
             body_parts.append(
-                f'  <text x="160" y="{min(list_y + 10, 1455)}" font-family="Helvetica, Arial, sans-serif" '
-                f'font-size="24" font-style="italic" fill="#333333">{_escape_text(more_label)}</text>'
+                f'  <text x="168" y="{hy - 6}" font-family="Helvetica, Arial, sans-serif" '
+                f'font-size="24" fill="#444444">{_escape_text(meta_txt)}</text>'
+            )
+            if offset < 1 + len(secondary):
+                body_parts.append(
+                    f'  <line x1="168" y1="{hy + 26}" x2="1100" y2="{hy + 26}" '
+                    f'stroke="#999999" stroke-width="1.5"/>'
+                )
+            list_y = hy + 84
+
+        remaining = len(articles) - min(len(articles), 3)
+        if remaining > 0:
+            more_label = "+ 1 MORE STORY INSIDE" if remaining == 1 else f"+ {remaining} MORE STORIES INSIDE"
+            body_parts.append(
+                f'  <text x="100" y="{min(max(list_y + 16, 1410), 1450)}" '
+                f'font-family="Helvetica, Arial, sans-serif" font-size="24" font-weight="bold" '
+                f'letter-spacing="2" fill="#333333">{_escape_text(more_label)}</text>'
             )
 
     svg = (
@@ -1607,17 +2004,15 @@ def generate_newspaper_cover_svg(
         f'font-size="{masthead_size}" font-weight="bold" letter-spacing="4" fill="#000000">'
         f'{_escape_text(masthead_clean)}</text>\n'
         '  <line x1="100" y1="214" x2="1100" y2="214" stroke="#000000" stroke-width="3"/>\n'
-        f'  <text x="100" y="250" font-family="Helvetica, Arial, sans-serif" font-size="24" '
-        f'font-weight="bold" letter-spacing="2" fill="#111111">{_escape_text(dateline_left)}</text>\n'
-        f'  <text x="1100" y="250" text-anchor="end" font-family="Helvetica, Arial, sans-serif" '
-        f'font-size="24" font-weight="bold" letter-spacing="2" fill="#111111">{_escape_text(dateline_right)}</text>\n'
+        f'  <text x="600" y="250" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="22" '
+        f'font-weight="bold" letter-spacing="2" fill="#111111">{_escape_text(issue_bar)}</text>\n'
         '  <line x1="100" y1="270" x2="1100" y2="270" stroke="#000000" stroke-width="1.5"/>\n'
         '  <line x1="100" y1="277" x2="1100" y2="277" stroke="#000000" stroke-width="4"/>\n'
         + "\n".join(body_parts)
         + "\n"
         '  <line x1="100" y1="1490" x2="1100" y2="1490" stroke="#000000" stroke-width="3"/>\n'
         '  <text x="600" y="1526" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" '
-        'font-size="20" letter-spacing="3" fill="#333333">E-INK DAILY EDITION</text>\n'
+        f'font-size="20" letter-spacing="3" fill="#333333">{_escape_text(colophon)}</text>\n'
         "</svg>\n"
     )
     _validate_xml(svg, "newspaper cover SVG")
@@ -1708,18 +2103,19 @@ def _try_render_newspaper_cover_png(
     articles: list[dict[str, Any]],
     *,
     date: str = "",
+    issue_number: int | None = None,
 ) -> bytes | None:
-    """Render a crisp grayscale PNG newspaper front-page cover via Pillow when available."""
+    """Render a crisp grayscale PNG folded-newspaper front-page cover via Pillow when available."""
     if Image is None or ImageDraw is None or ImageFont is None:
         return None
     masthead_clean = re.sub(r"\s+", " ", (masthead or "The Daily Edition").strip()).upper()
     masthead_size = 72 if len(masthead_clean) <= 18 else (56 if len(masthead_clean) <= 28 else 44)
 
     f_mast = _load_pil_font(_SERIF_BOLD_FONT_PATHS, masthead_size)
-    f_lead = _load_pil_font(_SERIF_BOLD_FONT_PATHS, 54)
-    f_item = _load_pil_font(_SERIF_BOLD_FONT_PATHS, 29)
-    f_sans_bold = _load_pil_font(_SANS_BOLD_FONT_PATHS, 23)
-    f_sans = _load_pil_font(_SANS_REGULAR_FONT_PATHS, 21)
+    f_lead = _load_pil_font(_SERIF_BOLD_FONT_PATHS, 56)
+    f_item = _load_pil_font(_SERIF_BOLD_FONT_PATHS, 38)
+    f_sans_bold = _load_pil_font(_SANS_BOLD_FONT_PATHS, 21)
+    f_sans = _load_pil_font(_SANS_REGULAR_FONT_PATHS, 22)
     f_author = _load_pil_font(_SERIF_REGULAR_FONT_PATHS, 28)
     if not (f_mast and f_lead and f_item and f_sans_bold and f_sans and f_author):
         return None
@@ -1733,55 +2129,64 @@ def _try_render_newspaper_cover_png(
 
     total_words = sum(int(a.get("word_count") or 0) for a in articles)
     story_count = len(articles)
-    story_label = "1 STORY" if story_count == 1 else f"{story_count} STORIES"
-    dateline_left = _truncate_text(format_display_date(date).upper() if date else "SPECIAL EDITION", 36)
-    dateline_right = f"{story_label} · {format_reading_time(total_words).upper()}"
-    draw.text((100, 242), dateline_left, fill=15, font=f_sans_bold, anchor="lm")
-    draw.text((1100, 242), dateline_right, fill=15, font=f_sans_bold, anchor="rm")
+    issue_bar = _truncate_text(
+        _format_issue_bar(
+            date=date,
+            story_count=story_count,
+            total_words=total_words,
+            issue_number=issue_number,
+        ),
+        74,
+    )
+    colophon = "E-INK SUNDAY EDITION" if "SUNDAY" in masthead_clean else "E-INK DAILY EDITION"
+    draw.text((600, 242), issue_bar, fill=15, font=f_sans_bold, anchor="mm")
     draw.line([(100, 270), (1100, 270)], fill=0, width=2)
     draw.line([(100, 277), (1100, 277)], fill=0, width=4)
 
     if articles:
         lead = articles[0]
-        lead_source = _truncate_text(str(lead.get("source") or "FEATURED").upper(), 36)
+        lead_source = _truncate_text(str(lead.get("source") or "LEAD STORY").upper(), 36)
         lead_read = format_reading_time(int(lead.get("word_count") or 0)).upper()
-        draw.text((100, 318), f"LEAD STORY · {lead_source} · {lead_read}", fill=50, font=f_sans_bold)
-        y = 362
-        for line in _wrap_lines(str(lead.get("title") or "Untitled"), 26, max_lines=3):
+        draw.text((100, 318), f"01 · {lead_source} · {lead_read}", fill=50, font=f_sans_bold)
+        y = 364
+        for line in _wrap_lines(str(lead.get("title") or "Untitled"), 28, max_lines=3):
             draw.text((100, y), line, fill=0, font=f_lead)
-            y += 66
+            y += 68
         lead_author = str(lead.get("author") or "").strip()
         if lead_author:
             draw.text((100, y + 6), _truncate_text(f"By {lead_author}", 54), fill=50, font=f_author)
-            y += 46
+            y += 48
 
-        rule_y = max(y + 18, 600)
+        rule_y = max(y + 24, 650)
         draw.line([(100, rule_y), (1100, rule_y)], fill=0, width=3)
         draw.text((100, rule_y + 26), "IN THIS EDITION", fill=0, font=f_sans_bold)
 
-        list_y = rule_y + 78
-        shown = articles[:6]
-        for idx, art in enumerate(shown, start=1):
-            num = f"{idx:02d}"
-            art_title = _truncate_text(str(art.get("title") or "Untitled"), 52)
+        list_y = rule_y + 82
+        secondary = articles[1:3]
+        for offset, art in enumerate(secondary, start=2):
+            num = f"{offset:02d}"
+            headline_lines = _wrap_lines(str(art.get("title") or "Untitled"), 32, max_lines=2)
             art_src = str(art.get("source") or "").strip()
             art_read = format_reading_time(int(art.get("word_count") or 0))
-            meta_txt = _truncate_text(f"{art_src} · {art_read}" if art_src else art_read, 60)
+            meta_txt = _truncate_text(f"{art_src} · {art_read}" if art_src else art_read, 58)
 
-            draw.text((100, list_y + 2), num, fill=0, font=f_sans_bold)
-            draw.text((160, list_y), art_title, fill=0, font=f_item)
-            draw.text((160, list_y + 38), meta_txt, fill=68, font=f_sans)
-            if idx < len(shown):
-                draw.line([(160, list_y + 76), (1100, list_y + 76)], fill=150, width=1)
-            list_y += 98
+            draw.text((100, list_y + 6), num, fill=0, font=f_sans_bold)
+            hy = list_y
+            for hline in headline_lines:
+                draw.text((168, hy), hline, fill=0, font=f_item)
+                hy += 48
+            draw.text((168, hy + 4), meta_txt, fill=68, font=f_sans)
+            if offset < 1 + len(secondary):
+                draw.line([(168, hy + 44), (1100, hy + 44)], fill=150, width=2)
+            list_y = hy + 72
 
-        remaining = len(articles) - len(shown)
+        remaining = len(articles) - min(len(articles), 3)
         if remaining > 0:
-            more_label = "+ 1 more story inside" if remaining == 1 else f"+ {remaining} more stories inside"
-            draw.text((160, min(list_y, 1445)), more_label, fill=50, font=f_sans)
+            more_label = "+ 1 MORE STORY INSIDE" if remaining == 1 else f"+ {remaining} MORE STORIES INSIDE"
+            draw.text((100, min(max(list_y + 12, 1410), 1445)), more_label, fill=50, font=f_sans_bold)
 
     draw.line([(100, 1490), (1100, 1490)], fill=0, width=3)
-    draw.text((600, 1522), "E-INK DAILY EDITION", fill=50, font=f_sans, anchor="mm")
+    draw.text((600, 1522), colophon, fill=50, font=f_sans, anchor="mm")
 
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
@@ -1815,14 +2220,19 @@ def create_newspaper_cover(
     articles: list[dict[str, Any]],
     *,
     date: str = "",
+    issue_number: int | None = None,
     prefer_png: bool = True,
 ) -> tuple[str, str, bytes]:
-    """Return (filename, media_type, bytes) for a Daily Edition cover (PNG via Pillow or pure-Python SVG)."""
+    """Return (filename, media_type, bytes) for a Daily/Sunday Edition cover (PNG via Pillow or pure-Python SVG)."""
     if prefer_png:
-        png = _try_render_newspaper_cover_png(masthead, articles, date=date)
+        png = _try_render_newspaper_cover_png(
+            masthead, articles, date=date, issue_number=issue_number
+        )
         if png is not None:
             return "cover.png", "image/png", png
-    svg = generate_newspaper_cover_svg(masthead, articles, date=date)
+    svg = generate_newspaper_cover_svg(
+        masthead, articles, date=date, issue_number=issue_number
+    )
     return "cover.svg", "image/svg+xml", svg.encode("utf-8")
 
 
@@ -1945,6 +2355,36 @@ def _build_toc_ncx(book_id: str, title: str, entries: list[tuple[str, str]]) -> 
     return ncx
 
 
+def _build_tldr_box_html(tldr: str, word_count: int = 0) -> str:
+    cleaned = re.sub(r"\s+", " ", (tldr or "").strip())
+    if not cleaned:
+        return ""
+    header = f"TL;DR · {format_reading_time(word_count)}" if word_count > 0 else "TL;DR"
+    return (
+        '  <div class="tldr-box">\n'
+        f'    <p class="tldr-header">{_escape_text(header)}</p>\n'
+        f'    <p class="tldr-text">{_escape_text(cleaned)}</p>\n'
+        "  </div>"
+    )
+
+
+def _build_editors_note_html(editors_note: str) -> str:
+    cleaned = clean_xml_text(editors_note or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not cleaned:
+        return ""
+    blocks = [b.strip() for b in re.split(r"\n\s*\n+", cleaned) if b.strip()]
+    paras = [
+        f"    <p>{'<br/>'.join(_escape_text(ln.strip()) for ln in blk.split(chr(10)) if ln.strip())}</p>"
+        for blk in blocks
+    ]
+    return (
+        '  <div class="editors-note">\n'
+        '    <p class="editors-note-label">Editor\'s Note</p>\n'
+        + "\n".join(paras)
+        + "\n  </div>\n"
+    )
+
+
 def _build_story_header_html(
     title: str,
     *,
@@ -1954,6 +2394,7 @@ def _build_story_header_html(
     url: str = "",
     word_count: int = 0,
     kicker: str = "",
+    tldr: str = "",
 ) -> str:
     kicker_parts: list[str] = []
     if kicker:
@@ -1989,13 +2430,34 @@ def _build_story_header_html(
     else:
         meta_block = ""
 
-    return (
+    header = (
         '  <div class="story-header">\n'
         f"{kicker_html}"
         f"  <h1>{_escape_text(title)}</h1>\n"
         f"{meta_block}"
         "  </div>"
     )
+    tldr_html = _build_tldr_box_html(tldr, word_count=word_count)
+    return f"{header}\n{tldr_html}" if tldr_html else header
+
+
+def _dedupe_image_entries(images: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if not images:
+        return []
+    seen: dict[str, dict[str, Any]] = {}
+    for img in images:
+        href = str(img.get("href") or "").strip()
+        data = img.get("data")
+        if not href or not isinstance(data, (bytes, bytearray)):
+            continue
+        if href not in seen:
+            seen[href] = {
+                "id": str(img.get("id") or f"img_{len(seen) + 1}"),
+                "href": href,
+                "media_type": str(img.get("media_type") or "image/png"),
+                "data": bytes(data),
+            }
+    return list(seen.values())
 
 
 def build_epub(
@@ -2011,6 +2473,8 @@ def build_epub(
     language: str = "en",
     word_count: int | None = None,
     include_cover: bool = True,
+    tldr: str = "",
+    images: list[dict[str, Any]] | None = None,
 ) -> None:
     """Create a clean, valid, e-ink-friendly EPUB 3.0 file with cover and NCX/Nav TOC."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2026,6 +2490,7 @@ def build_epub(
         date=date,
         url=url,
         word_count=words,
+        tldr=tldr,
     )
 
     content_xhtml = (
@@ -2050,6 +2515,7 @@ def build_epub(
     spine_extra: list[str] = []
     meta_extra: list[str] = []
     cover_files: list[tuple[str, bytes]] = []
+    image_entries = _dedupe_image_entries(images)
 
     if include_cover:
         cover_name, cover_mime, cover_bytes = create_article_cover(
@@ -2072,6 +2538,12 @@ def build_epub(
         landmarks.append(("cover", "Cover", "cover.xhtml"))
         cover_files.append((f"OEBPS/{cover_name}", cover_bytes))
         cover_files.append(("OEBPS/cover.xhtml", cover_xhtml.encode("utf-8")))
+
+    for img in image_entries:
+        manifest_extra.append(
+            f'    <item id="{_escape_attr(img["id"])}" href="{_escape_attr(img["href"])}" '
+            f'media-type="{_escape_attr(img["media_type"])}"/>'
+        )
 
     landmarks.append(("bodymatter", title, "content.xhtml"))
     nav_xhtml = _build_nav_xhtml(language, toc_entries, landmarks=landmarks)
@@ -2117,6 +2589,8 @@ def build_epub(
         zf.writestr("OEBPS/style.css", EPUB_CSS.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
         for zip_name, payload in cover_files:
             zf.writestr(zip_name, payload, compress_type=zipfile.ZIP_DEFLATED)
+        for img in image_entries:
+            zf.writestr(f"OEBPS/{img['href']}", img["data"], compress_type=zipfile.ZIP_DEFLATED)
         zf.writestr("OEBPS/content.xhtml", content_xhtml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
 
 
@@ -2129,8 +2603,11 @@ def build_newspaper_epub(
     language: str = "en",
     identifier: str = "",
     include_cover: bool = True,
+    editors_note: str = "",
+    issue_number: int | None = None,
+    images: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Compile multiple articles into a single newspaper-style Daily Edition EPUB 3 file."""
+    """Compile multiple articles into a single newspaper-style Daily/Sunday Edition EPUB 3 file."""
     if not articles:
         raise ValueError("Cannot build a newspaper Daily Edition with no articles")
 
@@ -2142,11 +2619,14 @@ def build_newspaper_epub(
     book_id = identifier or f"urn:uuid:{uuid.uuid4()}"
     modified_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    all_images: list[dict[str, Any]] = list(images or [])
     normalized_articles: list[dict[str, Any]] = []
     for idx, art in enumerate(articles, start=1):
         body = str(art.get("body_xhtml") or "")
         wc = art.get("word_count")
         words = int(wc) if wc is not None else count_words_in_xhtml(body)
+        if isinstance(art.get("images"), list):
+            all_images.extend(art["images"])
         normalized_articles.append({
             "index": idx,
             "href": f"story_{idx:02d}.xhtml",
@@ -2156,14 +2636,22 @@ def build_newspaper_epub(
             "source": str(art.get("source") or "").strip(),
             "date": str(art.get("date") or "").strip(),
             "url": str(art.get("url") or "").strip(),
+            "tldr": str(art.get("tldr") or "").strip(),
             "body_xhtml": body,
             "word_count": words,
         })
 
+    image_entries = _dedupe_image_entries(all_images)
     total_words = sum(a["word_count"] for a in normalized_articles)
     total_stories = len(normalized_articles)
     story_count_label = "1 story" if total_stories == 1 else f"{total_stories} stories"
     total_read_label = format_reading_time(total_words)
+
+    dateline_parts: list[str] = []
+    if issue_number is not None and issue_number > 0:
+        dateline_parts.append(f"No. {issue_number}")
+    dateline_parts.extend([display_date, story_count_label, total_read_label])
+    dateline_text = " · ".join(dateline_parts)
 
     front_items: list[str] = []
     for art in normalized_articles:
@@ -2182,6 +2670,8 @@ def build_newspaper_epub(
             "      </li>"
         )
 
+    editors_note_html = _build_editors_note_html(editors_note)
+
     frontpage_xhtml = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
         '<!DOCTYPE html>\n'
@@ -2193,8 +2683,9 @@ def build_newspaper_epub(
         "<body>\n"
         '  <div class="masthead">\n'
         f'    <p class="masthead-title">{_escape_text(masthead)}</p>\n'
-        f'    <p class="dateline">{_escape_text(display_date)} · {_escape_text(story_count_label)} · {_escape_text(total_read_label)}</p>\n'
+        f'    <p class="dateline">{_escape_text(dateline_text)}</p>\n'
         "  </div>\n"
+        f"{editors_note_html}"
         '  <ol class="edition-toc">\n'
         + "\n".join(front_items)
         + "\n  </ol>\n"
@@ -2220,6 +2711,7 @@ def build_newspaper_epub(
             masthead,
             normalized_articles,
             date=edition_date,
+            issue_number=issue_number,
         )
         cover_xhtml = _build_cover_xhtml(language, book_title, cover_name)
         meta_extra.append('    <meta name="cover" content="cover-image"/>')
@@ -2234,6 +2726,12 @@ def build_newspaper_epub(
         landmarks.append(("cover", "Cover", "cover.xhtml"))
         cover_files.append((f"OEBPS/{cover_name}", cover_bytes))
         cover_files.append(("OEBPS/cover.xhtml", cover_xhtml.encode("utf-8")))
+
+    for img in image_entries:
+        manifest_items.append(
+            f'    <item id="{_escape_attr(img["id"])}" href="{_escape_attr(img["href"])}" '
+            f'media-type="{_escape_attr(img["media_type"])}"/>'
+        )
 
     spine_items.append('    <itemref idref="frontpage"/>')
     landmarks.append(("toc", "Front Page", "frontpage.xhtml"))
@@ -2251,6 +2749,7 @@ def build_newspaper_epub(
             url=art["url"],
             word_count=art["word_count"],
             kicker=kicker,
+            tldr=art["tldr"],
         )
         story_xhtml = (
             '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -2312,6 +2811,8 @@ def build_newspaper_epub(
         zf.writestr("OEBPS/style.css", EPUB_CSS.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
         for zip_name, payload in cover_files:
             zf.writestr(zip_name, payload, compress_type=zipfile.ZIP_DEFLATED)
+        for img in image_entries:
+            zf.writestr(f"OEBPS/{img['href']}", img["data"], compress_type=zipfile.ZIP_DEFLATED)
         zf.writestr("OEBPS/frontpage.xhtml", frontpage_xhtml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
         for zip_name, payload in story_files:
             zf.writestr(zip_name, payload, compress_type=zipfile.ZIP_DEFLATED)
@@ -2615,21 +3116,174 @@ def send_epubs_to_kindle(
 
 
 # ---------------------------------------------------------------------------
+# Sunday Longread queue & issue number helpers
+# ---------------------------------------------------------------------------
+
+
+def is_longread(word_count: int, longread_minutes: int = DEFAULT_LONGREAD_MINUTES) -> bool:
+    """Return True when word_count meets or exceeds the Sunday longread threshold."""
+    threshold_words = max(1, int(longread_minutes)) * LONGREAD_WPM
+    return int(word_count) >= threshold_words
+
+
+def _serialize_queued_article(
+    article: dict[str, Any],
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    encoded_images: list[dict[str, Any]] = []
+    for img in article.get("images") or []:
+        data = img.get("data")
+        if isinstance(data, (bytes, bytearray)):
+            encoded_images.append({
+                "id": str(img.get("id") or ""),
+                "href": str(img.get("href") or ""),
+                "media_type": str(img.get("media_type") or "image/png"),
+                "data_b64": base64.b64encode(bytes(data)).decode("ascii"),
+            })
+    entry: dict[str, Any] = {
+        "title": str(article.get("title") or "Untitled").strip(),
+        "author": str(article.get("author") or "").strip(),
+        "source": str(article.get("source") or "").strip(),
+        "date": str(article.get("date") or "").strip(),
+        "url": str(article.get("url") or "").strip(),
+        "tldr": str(article.get("tldr") or "").strip(),
+        "body_xhtml": str(article.get("body_xhtml") or ""),
+        "word_count": int(article.get("word_count") or 0),
+        "images": encoded_images,
+        "queued_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    if metadata:
+        entry["metadata"] = metadata
+    return entry
+
+
+def _deserialize_queued_article(entry: dict[str, Any]) -> dict[str, Any]:
+    decoded_images: list[dict[str, Any]] = []
+    for img in entry.get("images") or []:
+        if not isinstance(img, dict):
+            continue
+        raw_b64 = img.get("data_b64")
+        if isinstance(raw_b64, str) and raw_b64:
+            try:
+                decoded_images.append({
+                    "id": str(img.get("id") or ""),
+                    "href": str(img.get("href") or ""),
+                    "media_type": str(img.get("media_type") or "image/png"),
+                    "data": base64.b64decode(raw_b64),
+                })
+            except Exception:
+                continue
+    return {
+        "title": str(entry.get("title") or "Untitled").strip(),
+        "author": str(entry.get("author") or "").strip(),
+        "source": str(entry.get("source") or "").strip(),
+        "date": str(entry.get("date") or "").strip(),
+        "url": str(entry.get("url") or "").strip(),
+        "tldr": str(entry.get("tldr") or "").strip(),
+        "body_xhtml": str(entry.get("body_xhtml") or ""),
+        "word_count": int(entry.get("word_count") or 0),
+        "images": decoded_images,
+        "metadata": entry.get("metadata") if isinstance(entry.get("metadata"), dict) else None,
+    }
+
+
+def load_sunday_queue(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    with path.open("r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if isinstance(data, dict) and isinstance(data.get("items"), list):
+        return [item for item in data["items"] if isinstance(item, dict)]
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    raise ValueError(f'Invalid Sunday queue JSON in {path}: expected {{"items": [...]}}')
+
+
+def enqueue_sunday_articles(
+    path: Path,
+    entries: list[tuple[dict[str, Any], dict[str, Any] | None]],
+    *,
+    dry_run: bool = False,  # pragma: allowlist secret
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Append longreads to the Sunday queue JSON, deduplicating by normalized URL or title."""
+    existing = load_sunday_queue(path)
+    seen_urls = {normalize_url(item.get("url")) for item in existing if normalize_url(item.get("url"))}
+    seen_titles = {normalize_title(item.get("title")) for item in existing if normalize_title(item.get("title"))}
+
+    added: list[dict[str, Any]] = []
+    skipped_dup: list[dict[str, Any]] = []
+
+    for art, meta in entries:
+        norm_u = normalize_url(art.get("url"))
+        norm_t = normalize_title(art.get("title"))
+        if (norm_u and norm_u in seen_urls) or (norm_t and norm_t in seen_titles):
+            skipped_dup.append({
+                "title": art.get("title") or "",
+                "url": art.get("url") or "",
+                "word_count": int(art.get("word_count") or 0),
+                "reason": "already_in_sunday_queue",
+            })
+            continue
+        serialized = _serialize_queued_article(art, meta)
+        existing.append(serialized)
+        if norm_u:
+            seen_urls.add(norm_u)
+        if norm_t:
+            seen_titles.add(norm_t)
+        added.append({
+            "title": serialized["title"],
+            "url": serialized["url"],
+            "word_count": serialized["word_count"],
+        })
+
+    if added and not dry_run:
+        atomic_write_json(path, {"items": existing})
+    return added, skipped_dup
+
+
+def clear_sunday_queue(path: Path) -> None:
+    atomic_write_json(path, {"items": []})
+
+
+def _resolve_issue_number(
+    cli_issue_number: int | None,
+    manifest_meta: dict[str, Any] | None = None,
+    sent_data: dict[str, Any] | None = None,
+) -> int | None:
+    if cli_issue_number is not None:
+        return int(cli_issue_number)
+    if manifest_meta and isinstance(manifest_meta.get("issue_number"), int) and manifest_meta["issue_number"] > 0:
+        return int(manifest_meta["issue_number"])
+    if sent_data is not None:
+        prev = sent_data.get("issue_number")
+        if isinstance(prev, int) and prev >= 0:
+            return prev + 1
+        return 1
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Subcommand handlers
 # ---------------------------------------------------------------------------
 
 
-def _load_manifest_items(manifest_arg: str) -> list[Any]:
+def _load_manifest(manifest_arg: str) -> tuple[list[Any], dict[str, Any]]:
     if manifest_arg == "-":
         manifest = json.load(sys.stdin)
     else:
         with Path(manifest_arg).open("r", encoding="utf-8") as fh:
             manifest = json.load(fh)
     if isinstance(manifest, dict) and isinstance(manifest.get("items"), list):
-        return manifest["items"]
+        meta = {k: v for k, v in manifest.items() if k != "items"}
+        return manifest["items"], meta
     if isinstance(manifest, list):
-        return manifest
+        return manifest, {}
     raise ValueError('Manifest must be {"items": [...]} or a JSON list')
+
+
+def _load_manifest_items(manifest_arg: str) -> list[Any]:
+    items, _ = _load_manifest(manifest_arg)
+    return items
 
 
 def _extract_manifest_article(
@@ -2637,20 +3291,32 @@ def _extract_manifest_article(
     *,
     timeout: int,
     min_words: int,
+    image_collector: ImageCollector | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """Extract a url/content manifest item into a normalized article dict.
 
     Returns (article_dict, skip_reason, error_reason).
     """
     kind = str(item.get("kind") or "").strip().lower()
+    item_tldr = str(item.get("tldr") or "").strip()
+
     if kind == "url":
         url = str(item.get("url") or "").strip()
         if not url:
             return None, None, "Missing required field 'url'"
-        article, fetch_err = fetch_url_article(url, timeout=timeout)
+        article, fetch_err = fetch_url_article(
+            url, timeout=timeout, image_collector=image_collector
+        )
         excerpt = str(item.get("fallback_body") or "")
         if excerpt:
-            excerpt_xhtml, excerpt_words = sanitize_html_fragment(excerpt, base_url=url)
+            excerpt_collector = (
+                ImageCollector(enabled=image_collector.enabled, timeout=image_collector.timeout)
+                if image_collector is not None
+                else None
+            )
+            excerpt_xhtml, excerpt_words = sanitize_html_fragment(
+                excerpt, base_url=url, image_collector=excerpt_collector
+            )
             fetched_words = article["word_count"] if article else 0
             if excerpt_words >= RSS_FALLBACK_MIN_WORDS and fetched_words < max(min_words, excerpt_words):
                 return {
@@ -2660,8 +3326,10 @@ def _extract_manifest_article(
                     "date": str(item.get("date") or "").strip(),
                     "source": str(item.get("source") or "").strip(),
                     "url": url,
+                    "tldr": item_tldr,
                     "body_xhtml": excerpt_xhtml,
                     "word_count": excerpt_words,
+                    "images": excerpt_collector.list_images() if excerpt_collector is not None else [],
                     "excerpt_only": True,
                 }, None, None
         if fetch_err or article is None:
@@ -2683,8 +3351,10 @@ def _extract_manifest_article(
             "date": str(item.get("date") or article["date"]).strip(),
             "source": str(item.get("source") or article["source"]).strip(),
             "url": url,
+            "tldr": item_tldr,
             "body_xhtml": article["body_xhtml"],
             "word_count": word_count,
+            "images": article.get("images") or [],
         }, None, None
 
     if kind == "content":
@@ -2700,9 +3370,13 @@ def _extract_manifest_article(
 
         fmt = str(item.get("format") or "html").strip().lower()
         if fmt == "html":
-            body_xhtml, word_count = sanitize_html_fragment(body_raw, base_url=item.get("url"))
+            body_xhtml, word_count = sanitize_html_fragment(
+                body_raw, base_url=item.get("url"), image_collector=image_collector
+            )
         elif fmt in {"markdown", "md"}:
-            body_xhtml, word_count = markdown_to_xhtml(body_raw)
+            body_xhtml, word_count = markdown_to_xhtml(
+                body_raw, image_collector=image_collector
+            )
         elif fmt in {"text", "txt", "plain"}:
             body_xhtml, word_count = plain_text_to_xhtml(body_raw)
         else:
@@ -2718,8 +3392,10 @@ def _extract_manifest_article(
             "date": str(item.get("date") or "").strip(),
             "source": str(item.get("source") or "").strip(),
             "url": str(item.get("url") or "").strip(),
+            "tldr": item_tldr,
             "body_xhtml": body_xhtml,
             "word_count": word_count,
+            "images": image_collector.list_images() if image_collector is not None else [],
         }, None, None
 
     return None, None, f"Unsupported manifest kind: {kind!r}"
@@ -2731,23 +3407,43 @@ def cmd_convert(args: argparse.Namespace) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     inputs = list(args.inputs or [])
-    if not inputs and not args.manifest and not args.rss:
-        raise SystemExit("Error: provide at least one URL/file input, --manifest, or --rss")
+    sunday_mode = bool(getattr(args, "sunday", None))
+    if not inputs and not args.manifest and not args.rss and not sunday_mode:
+        raise SystemExit("Error: provide at least one URL/file input, --manifest, --rss, or --sunday")
 
-    newspaper_mode = bool(args.newspaper)
+    newspaper_mode = bool(args.newspaper) or sunday_mode
     include_cover = not bool(args.no_cover)
+    fetch_images = not bool(getattr(args, "no_images", None))
+    hold_longreads = bool(getattr(args, "hold_longreads", None)) and not sunday_mode
+    longread_minutes = int(getattr(args, "longread_minutes", DEFAULT_LONGREAD_MINUTES))
+    sunday_queue_path = Path(getattr(args, "sunday_queue", str(DEFAULT_SUNDAY_QUEUE)))
+    dry_run = bool(getattr(args, "dry_run", None))
+    cli_tldr = str(getattr(args, "tldr", "") or "").strip()
+    img_timeout = min(int(args.timeout), IMAGE_FETCH_TIMEOUT)
 
     converted: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
+    held_for_sunday: list[dict[str, Any]] = []
     used_paths: set[Path] = set()
     newspaper_articles: list[dict[str, Any]] = []
+    manifest_meta: dict[str, Any] = {}
     single_input = (not newspaper_mode) and len(inputs) == 1 and not args.manifest and not args.rss
+
+    if sunday_mode:
+        try:
+            for entry in load_sunday_queue(sunday_queue_path):
+                newspaper_articles.append(_deserialize_queued_article(entry))
+        except Exception as exc:
+            errors.append({"input": str(sunday_queue_path), "error": f"{exc.__class__.__name__}: {exc}"})
 
     for raw in inputs:
         is_url = raw.lower().startswith(("http://", "https://"))
+        collector = ImageCollector(enabled=fetch_images, timeout=img_timeout)
         try:
             if is_url:
-                article, fetch_err = fetch_url_article(raw, timeout=args.timeout)
+                article, fetch_err = fetch_url_article(
+                    raw, timeout=args.timeout, image_collector=collector
+                )
                 if fetch_err or article is None:
                     errors.append({"input": raw, "error": fetch_err or "Failed to extract article"})
                     continue
@@ -2774,8 +3470,10 @@ def cmd_convert(args: argparse.Namespace) -> int:
                         "source": source,
                         "date": date,
                         "url": raw,
+                        "tldr": cli_tldr,
                         "body_xhtml": article["body_xhtml"],
                         "word_count": word_count,
+                        "images": article.get("images") or [],
                     })
                     continue
 
@@ -2792,6 +3490,8 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     language=args.language,
                     word_count=word_count,
                     include_cover=include_cover,
+                    tldr=cli_tldr,
+                    images=article.get("images") or [],
                 )
                 converted.append({
                     "input": raw,
@@ -2833,13 +3533,14 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 continue
 
             raw_text = src_path.read_text(encoding="utf-8")
+            tldr_val = cli_tldr
 
             if ext in HTML_EXTENSIONS:
-                article = extract_article_from_html(raw_text, url="")
+                article = extract_article_from_html(raw_text, url="", image_collector=collector)
                 body_xhtml = article["body_xhtml"]
                 word_count = article["word_count"]
                 if not body_xhtml.strip():
-                    body_xhtml, word_count = sanitize_html_fragment(raw_text)
+                    body_xhtml, word_count = sanitize_html_fragment(raw_text, image_collector=collector)
                 if not body_xhtml.strip():
                     errors.append({"input": raw, "error": "Empty HTML content after sanitization"})
                     continue
@@ -2860,7 +3561,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     md_for_body = md_rest
                 else:
                     md_for_body = md_body
-                body_xhtml, word_count = markdown_to_xhtml(md_for_body)
+                body_xhtml, word_count = markdown_to_xhtml(md_for_body, image_collector=collector)
                 if not body_xhtml.strip():
                     errors.append({"input": raw, "error": "Empty Markdown content after conversion"})
                     continue
@@ -2873,6 +3574,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 author = args.author or fm.get("author", "")
                 date = ("" if newspaper_mode else args.date) or fm.get("date", "")
                 source = args.source or fm.get("source", "")
+                tldr_val = cli_tldr or fm.get("tldr", "")
                 kind = "markdown"
 
             elif ext in TEXT_EXTENSIONS:
@@ -2903,8 +3605,10 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     "source": source,
                     "date": date,
                     "url": "",
+                    "tldr": tldr_val,
                     "body_xhtml": body_xhtml,
                     "word_count": word_count,
+                    "images": collector.list_images(),
                 })
                 continue
 
@@ -2919,6 +3623,8 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 language=args.language,
                 word_count=word_count,
                 include_cover=include_cover,
+                tldr=tldr_val,
+                images=collector.list_images(),
             )
             converted.append({
                 "input": raw,
@@ -2938,7 +3644,8 @@ def cmd_convert(args: argparse.Namespace) -> int:
         candidates: list[Any] = []
         if args.manifest:
             try:
-                candidates = list(_load_manifest_items(args.manifest))
+                loaded_items, manifest_meta = _load_manifest(args.manifest)
+                candidates = list(loaded_items)
             except Exception as exc:
                 errors.append({"input": args.manifest, "error": f"{exc.__class__.__name__}: {exc}"})
         candidates.extend({"kind": "rss", "url": feed} for feed in args.rss)
@@ -2950,8 +3657,12 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 errors.append({"input": f"manifest[{idx}]", "error": "Manifest entry must be a JSON object"})
                 continue
             try:
+                collector = ImageCollector(enabled=fetch_images, timeout=img_timeout)
                 art, skip_reason, err_reason = _extract_manifest_article(
-                    item, timeout=args.timeout, min_words=args.min_words
+                    item,
+                    timeout=args.timeout,
+                    min_words=args.min_words,
+                    image_collector=collector,
                 )
                 if err_reason or skip_reason or art is None:
                     errors.append({
@@ -2959,6 +3670,8 @@ def cmd_convert(args: argparse.Namespace) -> int:
                         "error": err_reason or skip_reason or "Failed to extract item",
                     })
                     continue
+                if not art.get("tldr") and cli_tldr:
+                    art["tldr"] = cli_tldr
                 if newspaper_mode:
                     newspaper_articles.append(art)
                 else:
@@ -2975,6 +3688,8 @@ def cmd_convert(args: argparse.Namespace) -> int:
                         language=args.language,
                         word_count=art["word_count"],
                         include_cover=include_cover,
+                        tldr=art.get("tldr") or "",
+                        images=art.get("images") or [],
                     )
                     converted.append({
                         "input": item.get("url") or item.get("title") or f"manifest[{idx}]",
@@ -2989,10 +3704,44 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     "error": f"{exc.__class__.__name__}: {exc}",
                 })
 
+    if newspaper_mode and hold_longreads and newspaper_articles:
+        weekday_articles: list[dict[str, Any]] = []
+        longread_entries: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+        for art in newspaper_articles:
+            if is_longread(int(art.get("word_count") or 0), longread_minutes):
+                longread_entries.append((art, None))
+            else:
+                weekday_articles.append(art)
+        if longread_entries:
+            added_q, _ = enqueue_sunday_articles(
+                sunday_queue_path, longread_entries, dry_run=dry_run
+            )
+            held_for_sunday.extend(added_q)
+        newspaper_articles = weekday_articles
+
     if newspaper_mode and newspaper_articles:
-        masthead = args.title.strip() if args.title and args.title.strip() else "The Daily Edition"
+        default_masthead = "The Sunday Edition" if sunday_mode else "The Daily Edition"
+        masthead = args.title.strip() if args.title and args.title.strip() else default_masthead
         edition_date = (args.date or datetime.now().strftime("%Y-%m-%d")).strip()
-        filename_title = f"{masthead} - {edition_date}" if edition_date else masthead
+        if sunday_mode:
+            filename_title = f"{edition_date} — {masthead}" if edition_date else masthead
+        else:
+            filename_title = f"{masthead} - {edition_date}" if edition_date else masthead
+
+        state_file_arg = str(getattr(args, "state_file", "") or "").strip()
+        sent_data = (
+            load_sent(Path(state_file_arg))
+            if state_file_arg
+            else None
+        )
+        issue_number = _resolve_issue_number(
+            getattr(args, "issue_number", None), manifest_meta, sent_data
+        )
+        editors_note = (
+            str(getattr(args, "editors_note", "") or "").strip()
+            or str(manifest_meta.get("editors_note") or "").strip()
+        )
+
         epub_path = unique_epub_path(out_dir, filename_title, used_paths, overwrite=args.overwrite)
         build_newspaper_epub(
             epub_path,
@@ -3001,9 +3750,19 @@ def cmd_convert(args: argparse.Namespace) -> int:
             date=edition_date,
             language=args.language,
             include_cover=include_cover,
+            editors_note=editors_note,
+            issue_number=issue_number,
         )
+        if sunday_mode and not dry_run:
+            clear_sunday_queue(sunday_queue_path)
+        if state_file_arg and sent_data is not None and issue_number is not None and not dry_run:
+            prev_issue = int(sent_data.get("issue_number") or 0)
+            if issue_number > prev_issue:
+                sent_data["issue_number"] = issue_number
+                atomic_write_json(Path(state_file_arg), sent_data)
+
         total_words = sum(int(a.get("word_count") or 0) for a in newspaper_articles)
-        converted.append({
+        bundle_entry: dict[str, Any] = {
             "epub_path": str(epub_path),
             "title": f"{masthead} — {edition_date}" if edition_date else masthead,
             "kind": "newspaper",
@@ -3011,9 +3770,14 @@ def cmd_convert(args: argparse.Namespace) -> int:
             "story_count": len(newspaper_articles),
             "word_count": total_words,
             "stories": [a["title"] for a in newspaper_articles],
-        })
+        }
+        if issue_number is not None:
+            bundle_entry["issue_number"] = issue_number
+        converted.append(bundle_entry)
 
     output: dict[str, Any] = {"converted": converted, "errors": errors}
+    if held_for_sunday or hold_longreads:
+        output["held_for_sunday"] = held_for_sunday
     rc = 0 if not errors else 1
 
     if getattr(args, "send_kindle", None):
@@ -3087,6 +3851,7 @@ def cmd_state(args: argparse.Namespace) -> int:
         "urls": urls,
         "feed_entry_ids": sorted(SentIndex(items).feed_entry_ids),
         "count": len(items),
+        "issue_number": int(data.get("issue_number") or 0),
     }
     print(json.dumps(result, ensure_ascii=False))
     return 0
@@ -3109,22 +3874,55 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
     sent_data = load_sent(state_file, create_if_missing=False)
     index = SentIndex(sent_data["items"])
-    if not args.manifest and not args.rss:
-        raise SystemExit("Error: provide --manifest or --rss")
-    candidates = list(_load_manifest_items(args.manifest)) if args.manifest else []
+    sunday_mode = bool(getattr(args, "sunday", None))
+    if not args.manifest and not args.rss and not sunday_mode:
+        raise SystemExit("Error: provide --manifest, --rss, or --sunday")
+
+    manifest_meta: dict[str, Any] = {}
+    candidates: list[Any] = []
+    if args.manifest:
+        loaded_items, manifest_meta = _load_manifest(args.manifest)
+        candidates = list(loaded_items)
     candidates.extend({"kind": "rss", "url": feed} for feed in args.rss)
     candidates, feed_errors = expand_feed_items(candidates, args)
 
-    newspaper_mode = bool(getattr(args, "newspaper", None))
+    newspaper_mode = bool(getattr(args, "newspaper", None)) or sunday_mode
     include_cover = not bool(getattr(args, "no_cover", None))
+    fetch_images = not bool(getattr(args, "no_images", None))
+    hold_longreads = bool(getattr(args, "hold_longreads", None)) and not sunday_mode
+    longread_minutes = int(getattr(args, "longread_minutes", DEFAULT_LONGREAD_MINUTES))
+    sunday_queue_path = Path(getattr(args, "sunday_queue", str(DEFAULT_SUNDAY_QUEUE)))
+    dry_run = bool(getattr(args, "dry_run", None))
+    cli_tldr = str(getattr(args, "tldr", "") or "").strip()
+    img_timeout = min(int(args.timeout), IMAGE_FETCH_TIMEOUT)
 
     ready: list[dict[str, Any]] = []
     record_items: list[dict[str, Any]] = []
     newspaper_articles: list[dict[str, Any]] = []
+    held_entries: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+    held_for_sunday: list[dict[str, Any]] = []
     skipped_duplicate: list[dict[str, Any]] = []
     skipped_unreadable: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = list(feed_errors)
     used_paths: set[Path] = set()
+
+    if sunday_mode:
+        try:
+            for entry in load_sunday_queue(sunday_queue_path):
+                q_art = _deserialize_queued_article(entry)
+                q_meta = q_art.get("metadata") or _build_record_metadata(q_art, q_art["title"])
+                if index.duplicate_reason(q_meta, kind="content"):
+                    continue
+                index.add(q_meta)
+                newspaper_articles.append(q_art)
+                record_items.append({
+                    "title": q_art["title"],
+                    "kind": "content",
+                    "word_count": q_art["word_count"],
+                    "metadata": q_meta,
+                })
+        except Exception as exc:
+            errors.append({"kind": "sunday_queue", "error": f"{exc.__class__.__name__}: {exc}"})
 
     for idx, item in enumerate(candidates):
         if not isinstance(item, dict):
@@ -3151,8 +3949,12 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
         try:
             if kind in {"url", "content"}:
+                collector = ImageCollector(enabled=fetch_images, timeout=img_timeout)
                 art, skip_reason, err_reason = _extract_manifest_article(
-                    item, timeout=args.timeout, min_words=args.min_words
+                    item,
+                    timeout=args.timeout,
+                    min_words=args.min_words,
+                    image_collector=collector,
                 )
                 if err_reason:
                     err_entry: dict[str, Any] = {"index": idx, "kind": kind, "error": err_reason}
@@ -3168,8 +3970,15 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                     })
                     continue
 
+                if not art.get("tldr") and cli_tldr:
+                    art["tldr"] = cli_tldr
+
                 meta = _build_record_metadata(item, art["title"])
                 index.add(meta)
+
+                if newspaper_mode and hold_longreads and is_longread(art["word_count"], longread_minutes):
+                    held_entries.append((art, meta))
+                    continue
 
                 if newspaper_mode:
                     newspaper_articles.append(art)
@@ -3198,6 +4007,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                         language=args.language,
                         word_count=art["word_count"],
                         include_cover=include_cover,
+                        tldr=art.get("tldr") or "",
+                        images=art.get("images") or [],
                     )
                     entry = {
                         "epub_path": str(epub_path),
@@ -3250,10 +4061,31 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                 "error": f"{exc.__class__.__name__}: {exc}",
             })
 
+    if held_entries:
+        added_q, _ = enqueue_sunday_articles(
+            sunday_queue_path, held_entries, dry_run=dry_run
+        )
+        held_for_sunday.extend(added_q)
+
+    prepared_issue_number: int | None = None
     if newspaper_mode and newspaper_articles:
-        masthead = (getattr(args, "title", "") or "").strip() or "The Daily Edition"
+        default_masthead = "The Sunday Edition" if sunday_mode else "The Daily Edition"
+        masthead = (getattr(args, "title", "") or "").strip() or default_masthead
         edition_date = (getattr(args, "date", "") or datetime.now().strftime("%Y-%m-%d")).strip()
-        filename_title = f"{masthead} - {edition_date}" if edition_date else masthead
+        if sunday_mode:
+            filename_title = f"{edition_date} — {masthead}" if edition_date else masthead
+        else:
+            filename_title = f"{masthead} - {edition_date}" if edition_date else masthead
+
+        issue_number = _resolve_issue_number(
+            getattr(args, "issue_number", None), manifest_meta, sent_data
+        )
+        prepared_issue_number = issue_number
+        editors_note = (
+            str(getattr(args, "editors_note", "") or "").strip()
+            or str(manifest_meta.get("editors_note") or "").strip()
+        )
+
         epub_path = unique_epub_path(out_dir, filename_title, used_paths)
         build_newspaper_epub(
             epub_path,
@@ -3262,9 +4094,14 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             date=edition_date,
             language=args.language,
             include_cover=include_cover,
+            editors_note=editors_note,
+            issue_number=issue_number,
         )
+        if sunday_mode and not dry_run:
+            clear_sunday_queue(sunday_queue_path)
+
         total_words = sum(int(a.get("word_count") or 0) for a in newspaper_articles)
-        ready.insert(0, {
+        bundle_ready: dict[str, Any] = {
             "epub_path": str(epub_path),
             "title": f"{masthead} — {edition_date}" if edition_date else masthead,
             "kind": "newspaper",
@@ -3272,10 +4109,16 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             "story_count": len(newspaper_articles),
             "word_count": total_words,
             "stories": [a["title"] for a in newspaper_articles],
-        })
+        }
+        if issue_number is not None:
+            bundle_ready["issue_number"] = issue_number
+        ready.insert(0, bundle_ready)
 
     prepared_path = out_dir / "prepared.json"
-    atomic_write_json(prepared_path, {"items": record_items})
+    prepared_payload: dict[str, Any] = {"items": record_items}
+    if prepared_issue_number is not None:
+        prepared_payload["issue_number"] = prepared_issue_number
+    atomic_write_json(prepared_path, prepared_payload)
 
     summary: dict[str, Any] = {
         "ready": ready,
@@ -3284,6 +4127,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         "errors": errors,
         "prepared_file": str(prepared_path),
     }
+    if held_for_sunday or hold_longreads:
+        summary["held_for_sunday"] = held_for_sunday
     rc = 0
 
     if getattr(args, "send_kindle", None):
@@ -3315,6 +4160,12 @@ def cmd_record(args: argparse.Namespace) -> int:
     else:
         with Path(source_arg).open("r", encoding="utf-8") as fh:
             raw = json.load(fh)
+
+    incoming_issue: int | None = None
+    if isinstance(raw, dict):
+        raw_issue = raw.get("issue_number")
+        if isinstance(raw_issue, int) and raw_issue > 0:
+            incoming_issue = raw_issue
 
     if isinstance(raw, dict) and isinstance(raw.get("items"), list):
         entries = raw["items"]
@@ -3356,13 +4207,20 @@ def cmd_record(args: argparse.Namespace) -> int:
         index.add(record)
         added += 1
 
-    if added > 0 or not state_file.exists():
+    issue_updated = bool(
+        incoming_issue is not None and incoming_issue > int(sent_data.get("issue_number") or 0)
+    )
+    if issue_updated and incoming_issue is not None:
+        sent_data["issue_number"] = incoming_issue
+
+    if added > 0 or issue_updated or not state_file.exists():
         atomic_write_json(state_file, sent_data)
 
     print(json.dumps({
         "added": added,
         "skipped_existing": skipped_existing,
         "total": len(sent_data["items"]),
+        "issue_number": int(sent_data.get("issue_number") or 0),
         "state_file": str(state_file),
     }, ensure_ascii=False))
     return 0
@@ -3524,6 +4382,51 @@ def _add_kindle_args(
     )
 
 
+def _add_edition_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--no-images",
+        action="store_true",
+        help="Skip downloading and embedding remote images inside the EPUB",
+    )
+    parser.add_argument(
+        "--editors-note",
+        default="",
+        help="Boxed Editor's Note rendered on the Daily/Sunday Edition Front Page",
+    )
+    parser.add_argument(
+        "--tldr",
+        default="",
+        help="One-sentence TL;DR callout shown below the story byline",
+    )
+    parser.add_argument(
+        "--issue-number",
+        type=_positive_int,
+        default=None,
+        help="Issue number printed on the cover issue bar (e.g. NO. 42); auto-increments with --state",
+    )
+    parser.add_argument(
+        "--hold-longreads",
+        action="store_true",
+        help="Hold articles >= --longread-minutes in --sunday-queue instead of the weekday edition",
+    )
+    parser.add_argument(
+        "--longread-minutes",
+        type=_positive_int,
+        default=DEFAULT_LONGREAD_MINUTES,
+        help=f"Reading-time threshold in minutes for --hold-longreads (default: {DEFAULT_LONGREAD_MINUTES} min at {LONGREAD_WPM} wpm)",
+    )
+    parser.add_argument(
+        "--sunday-queue",
+        default=str(DEFAULT_SUNDAY_QUEUE),
+        help=f"Path to Sunday longread queue JSON (default: {DEFAULT_SUNDAY_QUEUE})",
+    )
+    parser.add_argument(
+        "--sunday",
+        action="store_true",
+        help="Build 'YYYY-MM-DD — The Sunday Edition.epub' from --sunday-queue (clears queue on success unless --dry-run)",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="to_epub.py",
@@ -3554,6 +4457,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output directory for generated EPUB files (default: ./out)",
     )
     p_conv.add_argument(
+        "--state",
+        "--state-file",
+        "--sent-file",
+        dest="state_file",
+        default="",
+        help="Optional state JSON file for persistent issue_number tracking (e.g. ./sent.json)",
+    )
+    p_conv.add_argument(
         "--newspaper",
         action="store_true",
         help="Bundle all converted articles into a single newspaper-style Daily Edition EPUB",
@@ -3566,7 +4477,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument(
         "--title",
         default="",
-        help="Override document title (single input) or Daily Edition masthead (--newspaper)",
+        help="Override document title (single input) or Daily/Sunday Edition masthead (--newspaper/--sunday)",
     )
     p_conv.add_argument("--author", default="", help="Override document author")
     p_conv.add_argument("--source", default="", help="Override source/publication name")
@@ -3591,12 +4502,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FEED",
         help="RSS/Atom feed URL (or local file) to include; repeat for several feeds",
     )
+    _add_edition_args(p_conv)
     _add_feed_args(p_conv)
     _add_kindle_args(p_conv, include_send_flag=True)
     p_conv.set_defaults(func=cmd_convert)
 
     p_state = sub.add_parser("state", help="Print known IDs and URLs from the state JSON file")
     p_state.add_argument(
+        "--state",
         "--state-file",
         "--sent-file",
         dest="state_file",
@@ -3613,6 +4526,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output directory for EPUBs (default: ./out)",
     )
     p_prep.add_argument(
+        "--state",
         "--state-file",
         "--sent-file",
         dest="state_file",
@@ -3627,12 +4541,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument(
         "--title",
         default="",
-        help="Daily Edition masthead when using --newspaper (default: The Daily Edition)",
+        help="Daily/Sunday Edition masthead when using --newspaper/--sunday",
     )
     p_prep.add_argument(
         "--date",
         default="",
-        help="Daily Edition date YYYY-MM-DD when using --newspaper (default: today)",
+        help="Daily/Sunday Edition date YYYY-MM-DD when using --newspaper/--sunday (default: today)",
     )
     p_prep.add_argument(
         "--no-cover",
@@ -3649,6 +4563,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FEED",
         help="RSS/Atom feed URL (or local file) to include; repeat for several feeds",
     )
+    _add_edition_args(p_prep)
     _add_feed_args(p_prep)
     _add_kindle_args(p_prep, include_send_flag=True)
     p_prep.set_defaults(func=cmd_prepare)
@@ -3661,6 +4576,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_rec.add_argument("--items-json", default=None, help="Alternative JSON file (or '-' for stdin)")
     p_rec.add_argument(
+        "--state",
         "--state-file",
         "--sent-file",
         dest="state_file",
@@ -3688,6 +4604,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Add to an existing manifest instead of replacing it",
     )
     p_rss.add_argument(
+        "--state",
         "--state-file",
         "--sent-file",
         dest="state_file",
