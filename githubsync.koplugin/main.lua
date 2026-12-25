@@ -43,11 +43,25 @@ local function safe_call(fn, ...)
     return a, b, c
 end
 
+function GitHubSync:onDispatcherRegisterActions()
+    local ok, Dispatcher = pcall(require, "dispatcher")
+    if not ok or type(Dispatcher) ~= "table" or type(Dispatcher.registerAction) ~= "function" then
+        return
+    end
+    Dispatcher:registerAction("githubsync_sync_now", {
+        category = "none",
+        event = "GitHubSyncNow",
+        title = _("GitHub Sync: Sync now"),
+        general = true,
+    })
+end
+
 function GitHubSync:init()
     self.settings_file = Fs.join(DataStorage:getSettingsDir(), "githubsync.lua")
     self.state_path = Fs.join(DataStorage:getSettingsDir(), "githubsync_state.json")
     self.settings = LuaSettings:open(self.settings_file)
     self.ui.menu:registerToMainMenu(self)
+    self:onDispatcherRegisterActions()
     self.syncing = false
     self.updating = false
     self.update_applied = nil
@@ -563,6 +577,11 @@ function GitHubSync:onSyncNow()
         logger.err("GitHub Sync:", err)
         start()
     end
+end
+
+function GitHubSync:onGitHubSyncNow()
+    self:onSyncNow()
+    return true
 end
 
 function GitHubSync:onTestConnection()
