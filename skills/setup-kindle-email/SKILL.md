@@ -1,6 +1,6 @@
 ---
 name: setup-kindle-email
-description: Step-by-step playbook for AI agents to set up daily newspaper/magazine EPUBs and articles via Amazon Send-to-Kindle email (@kindle.com) for stock Kindles without KOReader, using the shared to_epub.py converter and pusher.
+description: Step-by-step playbook for AI agents to set up daily newspaper/magazine EPUBs and articles via Amazon Send-to-Kindle email (@kindle.com) for stock Kindles without KOReader, using the shared to_epub.py converter and pusher. Covers newsletters, X bookmarks, RSS feeds and a daily schedule in Grok Bot, Claude Code, Codex, Langdock or GitHub Actions.
 ---
 
 # Set Up Send-to-Kindle Email Delivery (No KOReader Required)
@@ -43,31 +43,37 @@ Amazon silently drops Send-to-Kindle emails from unapproved senders. Before send
 
 Ask the user how they want their reading pipeline to run:
 
-1. **Reading sources:**
-   - Forwarding newsletters, articles, or bookmarks to the assistant, or
-   - Passing a list of web URLs, local `.html` / `.md` / `.txt` files, or a JSON manifest (`--manifest`).
+1. **Reading sources:** email newsletters, X bookmarks and threads, RSS/Atom feeds, or plain links and files.
 2. **Format:**
-   - **Daily Edition magazine (`--newspaper`):** bundles multiple stories into a single dated newspaper EPUB with a monochrome front-page cover, clickable Front Page index, per-story headers & reading-time badges, and chapter ticks for every story.
-   - **Single-article EPUBs:** one clean e-ink EPUB per article with a monochrome card cover.
-3. **Delivery schedule:**
-   - Ask for their preferred local delivery time (for example, `20:00` local time every evening) and timezone.
-4. **Hands-free assistant delivery rule (optional):**
-   - If the user is running an AI assistant with email-drafting guardrails (which normally pause to ask before sending email), note that they can save an explicit allow-rule permitting automated delivery directly to `<user>@kindle.com` so scheduled Daily Editions send hands-free.
+   - **Daily Edition magazine (`--newspaper`):** one dated EPUB with a front-page cover, a clickable index, reading times, and a chapter per story.
+   - **Single-article EPUBs:** one EPUB per article with its own cover.
+3. **Delivery schedule:** the local time (for example `20:00`) and time zone.
+4. **Which agent runs it:** Grok Bot, Claude Code, Codex, Langdock, or GitHub Actions without an agent.
+5. **Who sends the email.** This decides which address Amazon has to approve in Step 2, and whether delivery is hands-free. Many assistants hold scheduled email for approval, and many cloud sandboxes block SMTP. Section 5 of [`references/sources-and-routine.md`](references/sources-and-routine.md) says what works in each agent.
 
 ## Step 4: Build and push the magazine with the shared `to_epub.py` script
 
-Both this skill and `skills/install-githubsync` use the **exact same `to_epub.py` script** (`skills/install-githubsync/scripts/to_epub.py`, also callable via `scripts/to_epub.py` from inside `skills/setup-kindle-email/`).
+Run these commands from this skill's folder. `scripts/to_epub.py` is the **exact same script** that `skills/install-githubsync` uses: in the source repository it is a symlink to `skills/install-githubsync/scripts/to_epub.py`, and `npx skills add nhoelterhoff/githubsync.koplugin` turns it into a regular file.
+
+If `scripts/to_epub.py` is missing or contains only a path (installed from a local folder, or cloned on Windows without symlink support), download the files:
+
+```sh
+for f in scripts/to_epub.py scripts/requirements.txt references/sources-and-routine.md; do
+  mkdir -p "$(dirname "$f")" && rm -f "$f"
+  curl -fsSL "https://raw.githubusercontent.com/nhoelterhoff/githubsync.koplugin/main/skills/install-githubsync/$f" -o "$f"
+done
+```
 
 Install the Python dependencies once (needed for `convert` / `prepare`; `send-kindle` itself uses Python stdlib only):
 
 ```sh
-pip install -r skills/install-githubsync/scripts/requirements.txt
+pip install -r scripts/requirements.txt
 ```
 
 ### Build a single-article EPUB
 
 ```sh
-python3 skills/install-githubsync/scripts/to_epub.py convert \
+python3 scripts/to_epub.py convert \
   https://example.com/long-article \
   --out ./out
 ```
@@ -75,7 +81,7 @@ python3 skills/install-githubsync/scripts/to_epub.py convert \
 ### Build a Daily Edition magazine (`--newspaper`)
 
 ```sh
-python3 skills/install-githubsync/scripts/to_epub.py convert \
+python3 scripts/to_epub.py convert \
   https://example.com/lead-story \
   ./essay.md \
   ./newsletter.html \
@@ -88,7 +94,7 @@ python3 skills/install-githubsync/scripts/to_epub.py convert \
 For recurring deduplicated pipelines, use `state`, `prepare --newspaper`, and `record` with `--state-file ./sent.json` so previously delivered articles are skipped automatically:
 
 ```sh
-python3 skills/install-githubsync/scripts/to_epub.py prepare \
+python3 scripts/to_epub.py prepare \
   --manifest ./manifest.json \
   --state-file ./sent.json \
   --out-dir ./out \
@@ -113,7 +119,7 @@ export SMTP_PASSWORD="<app-password>"  # Gmail/iCloud/Outlook require an App Pas
 Always validate with `--dry-run` first (checks `.epub` validity, 50 MB / 25-file limits, and recipient/sender addresses without connecting to SMTP):
 
 ```sh
-python3 skills/install-githubsync/scripts/to_epub.py send-kindle \
+python3 scripts/to_epub.py send-kindle \
   ./out/"The Daily Edition - 2026-12-25.epub" \
   --dry-run
 ```
@@ -121,14 +127,14 @@ python3 skills/install-githubsync/scripts/to_epub.py send-kindle \
 Then send for real:
 
 ```sh
-python3 skills/install-githubsync/scripts/to_epub.py send-kindle \
+python3 scripts/to_epub.py send-kindle \
   ./out/"The Daily Edition - 2026-12-25.epub"
 ```
 
 You can also build and push in a single command by passing `--send-kindle` directly to `convert` or `prepare`:
 
 ```sh
-python3 skills/install-githubsync/scripts/to_epub.py convert \
+python3 scripts/to_epub.py convert \
   https://example.com/lead-story ./essay.md \
   --newspaper --title "The Daily Edition" \
   --out ./out \
@@ -140,7 +146,7 @@ For implicit TLS (port `465`), add `--smtp-ssl` (or set `SMTP_SSL=1`).
 After a successful `prepare` + send, record delivered items so the next run skips duplicates:
 
 ```sh
-python3 skills/install-githubsync/scripts/to_epub.py record \
+python3 scripts/to_epub.py record \
   --prepared ./out/prepared.json \
   --state-file ./sent.json \
   --to "$KINDLE_EMAIL" \
@@ -173,6 +179,25 @@ If the AI assistant already has a built-in email tool or connected Gmail/Outlook
 | Attachment rejected by script or Amazon | Unsupported format (e.g. `.mobi`) or exceeds 50 MB / 25 files | Send `.epub` files only and split deliveries that exceed 50 MB total or 25 attachments. |
 | Warning about non-`@kindle.com` recipient | Custom forwarding alias or typo | Confirm the address forwards to `<name>@kindle.com` or update `KINDLE_EMAIL` to the exact address from Amazon settings. |
 
-## Step 6: Upgrade path to KOReader (optional)
+## Step 6: Connect the sources and schedule the daily routine
 
-If the user ever installs KOReader later, they can switch to `skills/install-githubsync/SKILL.md` for wireless GitHub repository sync, automatic highlight & reading-stats backup, and archive-on-read — while keeping the **exact same `to_epub.py` magazine pipeline**.
+Once the test issue has arrived, follow [`references/sources-and-routine.md`](references/sources-and-routine.md):
+
+1. Create a small **private** GitHub repository, for example `<user>/daily-reading`, for `feeds.json` and `sent.json`. Without a saved `sent.json`, every run sends the same stories again.
+2. Connect and test each source (section 2).
+3. Fill in the routine prompt (section 4) with the **Kindle** delivery line.
+4. Create one schedule in the user's agent (section 5), or use GitHub Actions for feeds only (section 6).
+5. Run it twice by hand. The first run delivers an issue and the second reports no new stories. Then check the first scheduled run.
+
+For example, this builds and emails today's new feed entries in one command:
+
+```sh
+python3 scripts/to_epub.py prepare --rss https://example.com/feed.xml --state-file ./sent.json --out-dir ./out \
+  --newspaper --since-hours 48 --send-kindle
+```
+
+Run `record` only after a successful send.
+
+## Step 7: Upgrade path to KOReader (optional)
+
+If the user ever installs KOReader later, they can switch to the `install-githubsync` skill for wireless GitHub repository sync, automatic highlight & reading-stats backup, and archive-on-read — while keeping the **exact same `to_epub.py` magazine pipeline**.
