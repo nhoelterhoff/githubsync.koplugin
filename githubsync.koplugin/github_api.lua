@@ -116,9 +116,10 @@ end
 
 local function default_http_request(opts)
     local https = Compat.try_require("ssl.https")
+    local http = Compat.try_require("socket.http")
     local ltn12 = Compat.try_require("ltn12")
     local socketutil = Compat.try_require("socketutil")
-    if not https or not ltn12 then
+    if (not https and not http) or not ltn12 then
         return nil, "HTTPS libraries are not available"
     end
 
@@ -128,8 +129,13 @@ local function default_http_request(opts)
         pcall(function()
             socketutil:set_timeout(timeout, maxtime)
         end)
-    elseif https then
-        https.TIMEOUT = opts.timeout or 30
+    else
+        if https then
+            https.TIMEOUT = opts.timeout or 30
+        end
+        if http then
+            http.TIMEOUT = opts.timeout or 30
+        end
     end
 
     local function reset_timeout()
@@ -175,7 +181,22 @@ local function default_http_request(opts)
             req_headers["Content-Length"] = tostring(#current_body)
         end
 
-        local ok, code, headers, status = https.request(request)
+        local scheme = parse_url_origin(current_url)
+        local transport = scheme == "http" and http or https
+        if not transport then
+            if file_handle then
+                pcall(function()
+                    file_handle:close()
+                end)
+            end
+            if opts.dest_path then
+                Fs.remove(opts.dest_path)
+            end
+            reset_timeout()
+            return nil, (scheme == "http" and "HTTP" or "HTTPS") .. " libraries are not available"
+        end
+
+        local ok, code, headers, status = transport.request(request)
         if not ok then
             if file_handle then
                 pcall(function()
@@ -268,10 +289,18 @@ function GitHubAPI:headers(extra)
     return headers
 end
 
+function GitHubAPI:api_root()
+    local base = self.config and self.config.api_base
+    if type(base) == "string" and base ~= "" then
+        return (base:gsub("/+$", ""))
+    end
+    return GitHubAPI.API_ROOT
+end
+
 function GitHubAPI:repo_url(suffix)
     return string.format(
         "%s/repos/%s/%s%s",
-        GitHubAPI.API_ROOT,
+        self:api_root(),
         url_encode(self.config.owner),
         url_encode(self.config.repo),
         suffix or ""
@@ -778,7 +807,7 @@ end
 
 function GitHubAPI:get_authenticated_user()
     local code, body = self:request({
-        url = GitHubAPI.API_ROOT .. "/user",
+        url = self:api_root() .. "/user",
         method = "GET",
         headers = self:headers(),
     })
@@ -826,7 +855,7 @@ end
 
 function GitHubAPI:list_installation_repos()
     local code, body = self:request({
-        url = GitHubAPI.API_ROOT .. "/user/installations?per_page=100",
+        url = self:api_root() .. "/user/installations?per_page=100",
         method = "GET",
         headers = self:headers(),
     })
@@ -848,7 +877,7 @@ function GitHubAPI:list_installation_repos()
         if type(inst) == "table" and inst.id then
             local rurl = string.format(
                 "%s/user/installations/%s/repositories?per_page=100",
-                GitHubAPI.API_ROOT,
+                self:api_root(),
                 url_encode(tostring(inst.id))
             )
             local rcode, rbody = self:request({
@@ -884,7 +913,7 @@ end
 
 function GitHubAPI:list_user_repos()
     local code, body = self:request({
-        url = GitHubAPI.API_ROOT .. "/user/repos?per_page=100&sort=updated",
+        url = self:api_root() .. "/user/repos?per_page=100&sort=updated",
         method = "GET",
         headers = self:headers(),
     })

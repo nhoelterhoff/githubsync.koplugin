@@ -104,6 +104,7 @@ function Updater:make_api(use_token)
         repo = repo,
         branch = branch,
         token = token,
+        api_base = self.config.api_base,
     }, self.http_request)
 end
 

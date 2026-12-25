@@ -585,6 +585,39 @@ local function test_sha256()
     local good = true
     good = assert_eq(name .. " empty", Hash.sha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") and good
     good = assert_eq(name .. " abc", Hash.sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") and good
+    good = assert_eq(name .. " 56 bytes", Hash.sha256(string.rep("a", 56)), "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a") and good
+    good = assert_eq(name .. " 300KB", Hash.sha256(string.rep("a", 300000)), "12e1b9b179b29a4f7e5889b185d7ac71bff0ad1f49a7b391d0911b737a0f5381") and good
+    if good then ok(name) end
+end
+
+local function test_api_base_override()
+    local name = "api_base and github_api_base config override"
+    local good = true
+
+    local def = Config.normalize({})
+    good = assert_eq(name .. " default empty", def.api_base, "") and good
+
+    local c1 = Config.normalize({ api_base = "http://127.0.0.1:8765///" })
+    good = assert_eq(name .. " api_base trimmed", c1.api_base, "http://127.0.0.1:8765") and good
+
+    local c2 = Config.normalize({ github_api_base = "https://ghe.example.com/api/v3/" })
+    good = assert_eq(name .. " github_api_base fallback", c2.api_base, "https://ghe.example.com/api/v3") and good
+
+    local c3 = Config.normalize({ api_base = "ftp://bad.example.com" })
+    good = assert_eq(name .. " invalid scheme rejected", c3.api_base, "") and good
+
+    local api_default = GitHubAPI:new({ owner = "o", repo = "r", branch = "main" })
+    good = assert_eq(name .. " default root", api_default:api_root(), "https://api.github.com") and good
+    good = assert_eq(name .. " default repo_url", api_default:repo_url(""), "https://api.github.com/repos/o/r") and good
+
+    local api_custom = GitHubAPI:new({ owner = "o", repo = "r", branch = "main", api_base = c1.api_base })
+    good = assert_eq(name .. " custom root", api_custom:api_root(), "http://127.0.0.1:8765") and good
+    good = assert_eq(name .. " custom repo_url", api_custom:repo_url("/releases/latest"), "http://127.0.0.1:8765/repos/o/r/releases/latest") and good
+
+    local updater = Updater:new({ config = c1 })
+    local uapi = updater:make_api()
+    good = assert_eq(name .. " updater inherits api_base", uapi:api_root(), "http://127.0.0.1:8765") and good
+
     if good then ok(name) end
 end
 
@@ -2024,6 +2057,7 @@ test_config_plugin_fallback()
 test_base64()
 test_parser_and_highlights()
 test_sha256()
+test_api_base_override()
 test_json_roundtrip()
 test_github_api_and_diff()
 test_mirror_delete_safety()
