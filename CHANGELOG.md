@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-25
+
+### Added
+
+- Native e-ink modal progress bar (`progress_dialog.lua` using KOReader's `ProgressWidget`, with automatic `InfoMessage` fallback) for both **Sync now** (including Gesture Manager sync) and **Check for plugin update**, showing clean minimal phase labels and counts without noisy per-file names.
+
+### Changed
+
+- Never display commit hashes anywhere in update progress, up-to-date messages, restart prompts, or **Last sync status** — always display the semantic version (`vX.Y.Z`, extracted from `_meta.lua` on the `main` channel and from the release tag on the `releases` channel).
+- Pin **GitHub Sync** to the top of Page 1 of KOReader's **Tools** menu in both the File Browser and Reader.
+- Slim down the **GitHub Sync** top-level menu to 3 items (**Sync now** or **Sign in with GitHub**, **Check for plugin update (vX.Y.Z)**, and **Settings ▸**), grouping **Account & repository ▸** and **Diagnostics ▸** cleanly inside **Settings**.
+
+### Fixed
+
+- Fix `hash.lua: string slice too long` crash on LuaJIT / Kindle when hashing large files (`statistics.sqlite3`, multi-MB payloads) by processing 64-byte SHA-256 blocks directly and streaming `Hash.file()` in 64 KB chunks instead of slicing the whole string onto the Lua stack.
+- Preserve `plugin_version` in `githubsync_state.json` across syncs.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added
@@ -72,7 +89,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automatic plugin self-updater supporting both `releases` (default) and `main` update channels, with `loadfile()` syntax validation and protection for `githubsync_config.lua`.
 - Offline unit test suite running under both Lua 5.4 and LuaJIT, `luacheck` linting, and release packaging workflow.
 
-[Unreleased]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.2.0...v0.2.1
