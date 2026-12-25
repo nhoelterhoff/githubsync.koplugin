@@ -448,6 +448,9 @@ def make_handler(state: MockGitHubState) -> type[BaseHTTPRequestHandler]:
                 if not repo:
                     self._send_json(404, {"message": "Not Found"})
                     status = 404
+                elif rel_path in repo["files"] and body.get("sha") != git_blob_sha(repo["files"][rel_path]):
+                    status = 409 if body.get("sha") else 422
+                    self._send_json(status, {"message": f"{rel_path} does not match {body.get('sha')}"})
                 else:
                     existed = rel_path in repo["files"]
                     repo["files"][rel_path] = content_bytes
@@ -474,6 +477,8 @@ def make_handler(state: MockGitHubState) -> type[BaseHTTPRequestHandler]:
                     "message": body.get("message", ""),
                     "size": len(content_bytes),
                     "sha256": sha256_hex(content_bytes),
+                    "text": content_bytes.decode("utf-8") if rel_path.endswith(".md") else None,
+                    "replaced_sha": body.get("sha"),
                     "has_auth": bool(self.headers.get("Authorization")),
                     "status": status,
                 }

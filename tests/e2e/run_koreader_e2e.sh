@@ -6,7 +6,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 KOREADER_VERSION="${KOREADER_VERSION:-v2026.07.1}"
 KOREADER_CACHE_DIR="${KOREADER_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/githubsync-e2e/koreader}"
-KOREADER_TIMEOUT_SEC="${KOREADER_TIMEOUT_SEC:-90}"
+KOREADER_TIMEOUT_SEC="${KOREADER_TIMEOUT_SEC:-150}"
 E2E_ARTIFACTS_DIR="${E2E_ARTIFACTS_DIR:-}"
 
 TARBALL_NAME="koreader-linux-x86_64-${KOREADER_VERSION}.tar.xz"
@@ -222,6 +222,9 @@ else:
         "archive_highlights_stats",
         "check_for_plugin_update",
         "check_for_plugin_update_idempotent",
+        "reader_plugin_loaded",
+        "offline_is_silent",
+        "notes_in_sync",
     ]
     for check in expected_checks:
         if check not in parsed_results:
@@ -270,6 +273,7 @@ else:
     idx_conn = find_idx("GET", "/repos/e2e-owner/e2e-library")
     idx_large_dl = find_idx("GET", "/repos/e2e-owner/e2e-library/contents/epubs/large-edition.epub")
     idx_hl = find_idx("PUT", "/repos/e2e-owner/e2e-library/contents/highlights/")
+    idx_notes = find_idx("PUT", "/repos/e2e-owner/e2e-library/contents/notes/hello-world.md")
     idx_meta = find_idx("PUT", "/repos/e2e-owner/e2e-library/contents/metadata/")
     idx_archive = find_idx("PUT", "/repos/e2e-owner/e2e-library/contents/archive/hello-world.epub")
     idx_delete = find_idx("DELETE", "/repos/e2e-owner/e2e-library/contents/epubs/hello-world.epub")
@@ -280,6 +284,7 @@ else:
         ("test_connection GET", idx_conn),
         ("large EPUB download GET", idx_large_dl),
         ("highlights backup PUT", idx_hl),
+        ("notes PUT", idx_notes),
         ("metadata backup PUT", idx_meta),
         ("archive upload PUT", idx_archive),
         ("epubs delete DELETE", idx_delete),
@@ -294,6 +299,33 @@ else:
             errors.append(
                 f"Archive-on-read safety ordering violated: hl={idx_hl}, archive={idx_archive}, delete={idx_delete}"
             )
+
+    if idx_notes is not None:
+        if idx_archive is not None and idx_notes > idx_archive:
+            errors.append(f"Notes pushed after archiving: notes={idx_notes}, archive={idx_archive}")
+        expected_notes = (
+            "# Hello World\n\n- **Author:** E2E Author\n- **File:** hello-world.epub\n\n"
+            "## Chapter 1 · Page 1 · 2026-12-25 12:00:00\n\n> E2E verified highlight text.\n"
+        )
+        if reqs[idx_notes].get("text") != expected_notes:
+            errors.append(f"Unexpected notes/hello-world.md: {reqs[idx_notes].get('text')!r}")
+
+    # Auto-sync on save: one upload per saved change, in order, and nothing else.
+    auto = [r for r in reqs if r.get("method") == "PUT" and r.get("remote_path") == "notes/large-edition.md"]
+    auto_expected = [
+        "> E2E auto-synced highlight.",
+        "**Note:** E2E first note.",
+        "**Note:** E2E edited note.",
+        "> E2E offline highlight.",
+        "> E2E highlight before closing.",
+    ]
+    if len(auto) != len(auto_expected):
+        errors.append(f"Expected {len(auto_expected)} auto-sync uploads, got {len(auto)}: {[r.get('text') for r in auto]}")
+    for req, needle in zip(auto, auto_expected):
+        if needle not in (req.get("text") or "") or req.get("status") not in (200, 201):
+            errors.append(f"Auto-sync upload lacks {needle!r}: {req}")
+    if auto and (auto[0].get("replaced_sha") or not all(r.get("replaced_sha") for r in auto[1:])):
+        errors.append("Auto-sync must create without a SHA and update with one")
 
     if idx_archive is not None:
         archived_sha = reqs[idx_archive].get("sha256")
