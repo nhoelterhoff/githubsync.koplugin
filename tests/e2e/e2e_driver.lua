@@ -259,22 +259,26 @@ local function run_e2e()
 
         -- Step 3: Run Sync now via real Dispatcher:execute (interactive flow + >256KB EPUB).
         function()
+            local SyncEngine = require("sync_engine")
+            shown_widgets = {}
             Dispatcher:execute({ githubsync_sync_now = true })
-            local sync1_text = find_shown_text("GitHub Sync finished.")
-            local sync1_dl = find_shown_text("Downloaded: 2")
+            local popup_text = find_shown_text("GitHub Sync finished.")
+            local state = SyncEngine:new{ state_path = plugin.state_path }:load_state()
             capture_screenshot("01_sync_result.png")
             close_modals(fm)
 
             local small_size = file_size(small_path)
             local large_size = file_size(large_path)
-            local dl_ok = sync1_text ~= nil
-                and sync1_dl ~= nil
+            local dl_ok = popup_text == nil
+                and state.last_result ~= nil
+                and state.last_result:find("Downloaded 2", 1, true) ~= nil
                 and small_size ~= nil and small_size > 0
                 and large_size ~= nil and large_size > 256 * 1024
             record(
                 "sync_now_first",
                 dl_ok,
-                string.format("small=%s large=%s", tostring(small_size), tostring(large_size))
+                string.format("small=%s large=%s popup=%s state=%s",
+                    tostring(small_size), tostring(large_size), tostring(popup_text), tostring(state.last_result))
             )
 
             -- Explicitly exercise real hash.lua on the >256KB EPUB inside KOReader's LuaJIT.
@@ -284,17 +288,20 @@ local function run_e2e()
             record("luajit_hash_large_epub", hash_ok, tostring(h_val))
         end,
 
-        -- Step 4: Run Sync now a second time to verify idempotency (0 downloaded, 2 unchanged).
+        -- Step 4: Run Sync now a second time to verify idempotency (0 downloaded, quiet finish).
         function()
+            local SyncEngine = require("sync_engine")
+            shown_widgets = {}
             plugin:onSyncNow()
-            local sync2_done = find_shown_text("GitHub Sync finished.")
-            local sync2_dl0 = find_shown_text("Downloaded: 0")
-            local sync2_unchanged = find_shown_text("Unchanged: 2")
+            local popup_text = find_shown_text("GitHub Sync finished.")
+            local state = SyncEngine:new{ state_path = plugin.state_path }:load_state()
             close_modals(fm)
             record(
                 "sync_now_idempotent",
-                sync2_done ~= nil and sync2_dl0 ~= nil and sync2_unchanged ~= nil,
-                sync2_done or "missing idempotent sync dialog"
+                popup_text == nil
+                    and state.last_result ~= nil
+                    and state.last_result:find("Downloaded 0", 1, true) ~= nil,
+                tostring(state.last_result or "missing state")
             )
         end,
 
@@ -326,23 +333,23 @@ local function run_e2e()
             write_file(sdr_dir .. "/metadata.epub.lua", meta_lua)
             write_file(DataStorage:getSettingsDir() .. "/statistics.sqlite3", "SQLite format 3\0e2e-stats-payload")
 
+            local SyncEngine = require("sync_engine")
+            shown_widgets = {}
             plugin:onSyncNow()
-            local arch_done = find_shown_text("GitHub Sync finished.")
-            local arch_cnt = find_shown_text("Archived: 1")
-            local hl_cnt = find_shown_text("Highlights backed up: 1")
-            local notes_cnt = find_shown_text("Note files pushed: 1")
-            local stats_yes = find_shown_text("Reading stats backed up: yes")
+            local popup_text = find_shown_text("GitHub Sync finished.")
+            local state = SyncEngine:new{ state_path = plugin.state_path }:load_state()
+            local summary = state.last_result or ""
             capture_screenshot("02_archive_and_stats.png")
             close_modals(fm)
 
-            local arch_ok = arch_done ~= nil
-                and arch_cnt ~= nil
-                and hl_cnt ~= nil
-                and notes_cnt ~= nil
-                and stats_yes ~= nil
+            local arch_ok = popup_text == nil
+                and summary:find("archived 1", 1, true) ~= nil
+                and summary:find("highlights backed up 1", 1, true) ~= nil
+                and summary:find("note files pushed 1", 1, true) ~= nil
+                and summary:find("stats backed up yes", 1, true) ~= nil
                 and not file_exists(small_path)
                 and file_exists(large_path)
-            record("archive_highlights_stats", arch_ok, arch_done or "archive/stats mismatch")
+            record("archive_highlights_stats", arch_ok, summary ~= "" and summary or "archive/stats mismatch")
         end,
 
         -- Step 6: Run Check for plugin update against mock /releases/latest.
@@ -436,13 +443,21 @@ local function run_e2e()
 
         -- Step 13: Everything is on GitHub, so Sync now compares blob SHAs and uploads no note.
         function()
+            local SyncEngine = require("sync_engine")
             close_modals(FileManager.instance)
-            FileManager.instance.githubsync:onSyncNow()
-            local done = find_shown_text("GitHub Sync finished.")
-            local none = find_shown_text("Note files pushed: 0")
+            shown_widgets = {}
+            local gs = FileManager.instance.githubsync
+            gs:onSyncNow()
+            local popup_text = find_shown_text("GitHub Sync finished.")
+            local state = SyncEngine:new{ state_path = gs.state_path }:load_state()
+            local summary = state.last_result or ""
             capture_screenshot("05_notes_in_sync.png")
             close_modals(FileManager.instance)
-            record("notes_in_sync", none ~= nil, done or "missing sync dialog")
+            record(
+                "notes_in_sync",
+                popup_text == nil and summary:find("note files pushed 0", 1, true) ~= nil,
+                summary ~= "" and summary or "missing sync state"
+            )
         end,
     }
 
