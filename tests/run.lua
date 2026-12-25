@@ -26,6 +26,7 @@ local Parser = require("lua_parser")
 local Highlights = require("highlights")
 local Fs = require("fsutil")
 local GitHubAPI = require("github_api")
+local ProgressDialog = require("progress_dialog")
 local SyncEngine = require("sync_engine")
 local Updater = require("updater")
 local Json = require("json")
@@ -585,6 +586,43 @@ local function test_sha256()
     local good = true
     good = assert_eq(name .. " empty", Hash.sha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") and good
     good = assert_eq(name .. " abc", Hash.sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") and good
+    if good then ok(name) end
+end
+
+local function test_sha256_large_payloads()
+    local name = "sha256 handles large payloads (256 KB and 1 MB) without LuaJIT slice overflow"
+    local tmp = tempdir()
+    local good = true
+
+    local payload_256k = string.rep("a", 256 * 1024)
+    local expected_256k = "dd3dde87623d9a6b354c68c943d189c89c63652d945e7bbdf0986cae91a49521"
+    good = assert_eq(name .. " 256KB string", Hash.sha256(payload_256k), expected_256k) and good
+
+    local file_256k = Fs.join(tmp, "stats_256k.bin")
+    write(file_256k, payload_256k)
+    good = assert_eq(name .. " 256KB file", Hash.file(file_256k), expected_256k) and good
+
+    local payload_1m = string.rep("a", 1024 * 1024)
+    local expected_1m = "9bc1b2a288b26af7257a36277ae3816a7d4f16e89c1e7e77d0a5c48bad62b360"
+    good = assert_eq(name .. " 1MB string", Hash.sha256(payload_1m), expected_1m) and good
+
+    local file_1m = Fs.join(tmp, "stats_1m.bin")
+    write(file_1m, payload_1m)
+    good = assert_eq(name .. " 1MB file", Hash.file(file_1m), expected_1m) and good
+
+    local byte_block = {}
+    for i = 0, 255 do
+        byte_block[i + 1] = string.char(i)
+    end
+    local binary_256k = string.rep(table.concat(byte_block), 1024)
+    local expected_bin = "2312394bd99545d9de131c24efb781e765ac1aec243f2ed9347597a793a415e9"
+    good = assert_eq(name .. " 256KB binary string", Hash.sha256(binary_256k), expected_bin) and good
+
+    local file_bin = Fs.join(tmp, "binary_256k.bin")
+    write(file_bin, binary_256k)
+    good = assert_eq(name .. " 256KB binary file", Hash.file(file_bin), expected_bin) and good
+
+    Fs.remove_tree(tmp)
     if good then ok(name) end
 end
 
@@ -1702,7 +1740,7 @@ local function test_updater_progress_events()
     good = assert_eq(name .. " result from_version", res.from_version, "v0.2.1") and good
     good = assert_eq(name .. " result version", res.version, "v0.2.2") and good
     good = assert_eq(name .. " events", describe_events(events),
-        "checking; downloading 1/3 _meta.lua; downloading 2/3 helper.lua; downloading 3/3 main.lua; applying") and good
+        "checking; resolved; downloading 1/3 _meta.lua; downloading 2/3 helper.lua; downloading 3/3 main.lua; applying") and good
     good = assert_eq(name .. " checking version", events[1].current_version, "0.2.1") and good
     for i = 2, #events do
         good = assert_eq(name .. " from " .. i, events[i].from_version, "v0.2.1") and good
@@ -1714,13 +1752,15 @@ local function test_updater_progress_events()
     updater:check_and_update({ on_progress = record })
     good = assert_eq(name .. " up to date only checks", describe_events(events), "checking") and good
 
-    -- The main channel identifies both ends by commit SHA.
+    -- The main channel extracts semantic versions from _meta.lua and never exposes a commit SHA.
+    write(Fs.join(plugin_dir, "_meta.lua"), 'return { version = "0.3.0" }\n')
+    mock:put_local("githubsync.koplugin/_meta.lua", 'return { fullname = "GitHub Sync", version = "0.3.1" }\n')
     write(state_path, Json.encode({ plugin_commit_sha = "1111111111111111111111111111111111111111" }))
     updater.config.update_channel = "main"
     local main_res = updater:check_and_update({ on_progress = function() error("ui broke") end })
     good = assert_true(name .. " throwing callback is harmless", main_res.updated, main_res.error) and good
-    good = assert_eq(name .. " main from_version", main_res.from_version, "1111111") and good
-    good = assert_eq(name .. " main version", main_res.version, "abcdef1") and good
+    good = assert_eq(name .. " main from_version", main_res.from_version, "v0.3.0") and good
+    good = assert_eq(name .. " main version", main_res.version, "v0.3.1") and good
 
     Fs.remove_tree(tmp)
     if good then ok(name) end
@@ -1821,10 +1861,14 @@ local function test_manual_sync_ui()
 
         ui.repaint_error = true -- A failing repaint must not break the sync.
         plugin:onSyncNow()
-        good = assert_eq(name .. " listing text", ui.shown[1], "Syncing with GitHub…\nListing remote EPUBs…") and good
-        good = assert_eq(name .. " download text", ui.shown[2],
-            "Syncing with GitHub…\nDownloading 1 / 1:\nAI Computers.epub") and good
-        good = assert_eq(name .. " every dialog repainted", ui.repaints, #ui.shown) and good
+        good = assert_eq(name .. " initial text", ui.shown[1], "GitHub Sync\nChecking connection…") and good
+        good = assert_eq(name .. " listing text", ui.shown[2], "GitHub Sync\nListing books…") and good
+        good = assert_eq(name .. " download text", ui.shown[3], "GitHub Sync\nSyncing… (1/1)") and good
+        for i = 1, #ui.shown - 1 do
+            good = assert_eq(name .. " no filename in progress " .. i,
+                ui.shown[i]:find("AI Computers", 1, true), nil) and good
+        end
+        good = assert_true(name .. " every step repainted", ui.repaints >= #ui.shown) and good
         good = assert_eq(name .. " one dialog at a time", ui.max_open, 1) and good
         good = assert_eq(name .. " only the result stays open", #ui.open, 1) and good
         good = assert_eq(name .. " result text", ui.open[1].text,
@@ -1897,7 +1941,7 @@ local function test_sync_result_formatting()
 end
 
 local function test_manual_update_ui()
-    local name = "manual update check shows progress, version change, and menu version"
+    local name = "manual update check shows progress, version change, and menu version without commit hashes"
     local good = true
     local success, err = with_plugin(function(plugin, ui)
         local behavior
@@ -1909,25 +1953,48 @@ local function test_manual_update_ui()
         end
         behavior = function(opts)
             local report = opts.on_progress or function() end
-            report({ stage = "checking", current_version = "0.2.1" })
-            report({ stage = "downloading", from_version = "v0.2.1", to_version = "v0.2.2",
+            report({ stage = "checking", current_version = "0.3.0" })
+            report({ stage = "resolved", from_version = "v0.3.0", to_version = "v0.3.1" })
+            report({ stage = "downloading", from_version = "v0.3.0", to_version = "v0.3.1",
                 current = 1, total = 2, file = "main.lua" })
-            report({ stage = "applying", from_version = "v0.2.1", to_version = "v0.2.2" })
-            return { ok = true, updated = true, sha = "abcdef123", from_version = "v0.2.1", version = "v0.2.2" }
+            report({ stage = "applying", from_version = "v0.3.0", to_version = "v0.3.1" })
+            return { ok = true, updated = true, sha = "5aedb90123456789", from_version = "v0.3.0", version = "v0.3.1" }
         end
         plugin:onCheckForUpdate()
-        good = assert_eq(name .. " checking", ui.shown[1],
-            "Checking for GitHub Sync updates…\nInstalled version: v0.2.1") and good
-        good = assert_eq(name .. " downloading", ui.shown[2],
-            "Updating GitHub Sync…\nv0.2.1 → v0.2.2\nDownloading 1 / 2:\nmain.lua") and good
-        good = assert_eq(name .. " applying", ui.shown[3],
-            "Updating GitHub Sync…\nv0.2.1 → v0.2.2\nApplying update…") and good
+        good = assert_eq(name .. " initial checking", ui.shown[1], "GitHub Sync\nChecking for updates…") and good
+        good = assert_eq(name .. " resolved", ui.shown[3], "GitHub Sync\nUpdating v0.3.0 → v0.3.1…") and good
+        good = assert_eq(name .. " downloading no filename", ui.shown[4],
+            "GitHub Sync\nUpdating v0.3.0 → v0.3.1… (1/2)") and good
+        good = assert_eq(name .. " applying", ui.shown[5], "GitHub Sync\nInstalling update…") and good
+        good = assert_eq(name .. " done", ui.shown[6], "GitHub Sync\nUpdated to v0.3.1") and good
+        for i = 1, #ui.shown do
+            good = assert_eq(name .. " no filename in update progress " .. i,
+                ui.shown[i]:find("main.lua", 1, true), nil) and good
+            good = assert_eq(name .. " no sha in update progress " .. i,
+                ui.shown[i]:find("5aedb90", 1, true), nil) and good
+        end
         good = assert_eq(name .. " progress closed", #ui.open, 0) and good
         good = assert_eq(name .. " restart prompt", ui.restart_text,
-            "GitHub Sync updated: v0.2.1 → v0.2.2.\n\nRestart KOReader now to apply the update?") and good
+            "GitHub Sync updated: v0.3.0 → v0.3.1.\n\nRestart KOReader now to apply the update?") and good
+        good = assert_eq(name .. " no sha in restart", ui.restart_text:find("5aedb90", 1, true), nil) and good
 
-        plugin:promptRestart({ sha = "abcdef123456" })
-        good = assert_contains(name .. " sha fallback", ui.restart_text, "was updated to abcdef1.") and good
+        -- Even if only a SHA is passed (no version), never display a commit hash.
+        plugin:promptRestart({ sha = "5aedb90123456" })
+        good = assert_eq(name .. " no sha fallback", ui.restart_text:find("5aedb90", 1, true), nil) and good
+        good = assert_eq(name .. " generic restart text", ui.restart_text,
+            "GitHub Sync was updated.\n\nRestart KOReader now to apply the update?") and good
+
+        -- Already up to date shows version only, never a commit hash.
+        plugin.update_applied = nil
+        ui.open, ui.shown = {}, {}
+        behavior = function()
+            return { ok = true, updated = false, up_to_date = true, sha = "5aedb90123456", version = "v0.3.1" } -- pragma: allowlist secret
+        end
+        plugin:onCheckForUpdate()
+        good = assert_eq(name .. " up to date closes progress", #ui.open, 1) and good
+        good = assert_eq(name .. " up to date message", ui.open[1].text,
+            "GitHub Sync is already up to date (v0.3.1).") and good
+        good = assert_eq(name .. " up to date hides sha", ui.open[1].text:find("5aedb90", 1, true), nil) and good
 
         -- Background checks never report progress.
         plugin.update_applied = nil
@@ -1936,6 +2003,7 @@ local function test_manual_update_ui()
         good = assert_eq(name .. " background is silent", #ui.shown + #ui.toasts, 0) and good
 
         plugin.update_applied = nil
+        ui.open = {}
         behavior = function(opts)
             opts.on_progress({ stage = "checking" })
             error("boom")
@@ -1948,7 +2016,8 @@ local function test_manual_update_ui()
         local function update_label()
             local items = {}
             plugin:addToMainMenu(items)
-            for _, item in ipairs(items.githubsync.sub_item_table) do
+            local sub = items.githubsync.sub_item_table_func()
+            for _, item in ipairs(sub) do
                 local label = item.text or (item.text_func and item.text_func())
                 if label:find("Check for plugin update", 1, true) then
                     return label
@@ -2001,7 +2070,7 @@ local function test_dispatcher_action_and_gesture_sync()
         plugin.makeEngine = function() return engine end
         local handled = plugin:onGitHubSyncNow()
         good = assert_eq(name .. " returns true", handled, true) and good
-        good = assert_eq(name .. " progress shown", ui.shown[1], "Syncing with GitHub…\nListing remote EPUBs…") and good
+        good = assert_eq(name .. " progress shown", ui.shown[1], "GitHub Sync\nChecking connection…") and good
         good = assert_eq(name .. " result dialog open", #ui.open, 1) and good
         good = assert_contains(name .. " downloaded 1", ui.open[1].text, "Downloaded: 1") and good
         good = assert_eq(name .. " refreshed file browser", ui.refreshes, 1) and good
@@ -2018,12 +2087,276 @@ local function test_dispatcher_action_and_gesture_sync()
     if good then ok(name) end
 end
 
+local function test_updater_never_shows_commit_sha()
+    local name = "updater main and releases channels never expose commit hashes in UI text"
+    local tmp = tempdir()
+    local sha = "5aedb90deadbeef1234567890abcdef123456789"
+    local short_sha = sha:sub(1, 7)
+    local mock = MockGitHub:new({
+        owner = "nhoelterhoff",
+        repo = "githubsync.koplugin",
+        branch = "main",
+        commit_sha = sha,
+    })
+    populate_remote_plugin(mock, 9)
+    mock:put_local("githubsync.koplugin/_meta.lua", 'return { fullname = "GitHub Sync", version = "0.3.1" }\n')
+
+    local updater, plugin_dir, state_path = setup_updater_env(tmp, mock, { update_channel = "main" })
+    write(Fs.join(plugin_dir, "_meta.lua"), 'return { fullname = "GitHub Sync", version = "0.3.1" }\n')
+    write(state_path, Json.encode({ plugin_commit_sha = "1111111111111111111111111111111111111111" }))
+
+    local good = true
+    -- Default update_channel must be "releases".
+    good = assert_eq(name .. " default update_channel", Config.DEFAULTS.update_channel, "releases") and good
+    good = assert_eq(name .. " normalize default channel", Config.normalize({}).update_channel, "releases") and good
+
+    -- Same-version main commit: detects new SHA internally, displays v0.3.1 (never SHA).
+    local res = updater:check_and_update({ force = true })
+    good = assert_true(name .. " same-version main updated", res.updated, res.error) and good
+    good = assert_eq(name .. " same-version main sha tracked", res.sha, sha) and good
+    good = assert_eq(name .. " same-version main version", res.version, "v0.3.1") and good
+    good = assert_eq(name .. " same-version main from", res.from_version, "v0.3.1") and good
+
+    local success, err = with_plugin(function(plugin, ui)
+        plugin:promptRestart(res)
+        good = assert_eq(name .. " same-version restart text", ui.restart_text,
+            "GitHub Sync was updated to v0.3.1.\n\nRestart KOReader now to apply the update?") and good
+        good = assert_eq(name .. " restart has no sha", ui.restart_text:find(short_sha, 1, true), nil) and good
+
+        -- Last sync status never shows commit hash either.
+        plugin.path = plugin_dir
+        plugin.state_path = state_path
+        plugin.loadConfig = function() return nil end
+        ui.open = {}
+        plugin:onLastSyncStatus()
+        good = assert_eq(name .. " status dialog open", #ui.open, 1) and good
+        good = assert_contains(name .. " status shows version", ui.open[1].text, "Plugin version: v0.3.1") and good
+        good = assert_eq(name .. " status has no sha", ui.open[1].text:find(short_sha, 1, true), nil) and good
+    end)
+    good = assert_true(name .. " runs", success, tostring(err)) and good
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+local function test_progress_dialog_native_and_fallback()
+    local name = "progress dialog renders native ProgressWidget, clamps values, closes cleanly, and falls back"
+    local good = true
+
+    -- 1. Clamp edge cases
+    good = assert_eq(name .. " clamp negative", ProgressDialog.clamp(-0.5), 0) and good
+    good = assert_eq(name .. " clamp over 1", ProgressDialog.clamp(1.75), 1) and good
+    good = assert_eq(name .. " clamp mid", ProgressDialog.clamp(0.42), 0.42) and good
+    good = assert_eq(name .. " clamp nil", ProgressDialog.clamp(nil), 0) and good
+    good = assert_eq(name .. " clamp nan", ProgressDialog.clamp(0 / 0), 0) and good
+
+    -- 2. Native KOReader widget mode
+    local shown, closed, dirty_calls, repaints, layout_resets = {}, {}, 0, 0, 0
+    local ui_stub = {
+        show = function(_, w) shown[#shown + 1] = w end,
+        close = function(_, w) closed[#closed + 1] = w end,
+        setDirty = function() dirty_calls = dirty_calls + 1 end,
+        forceRePaint = function() repaints = repaints + 1 end,
+    }
+    local function make_widget(kind)
+        return {
+            new = function(_, o)
+                o = o or {}
+                o._kind = kind
+                return o
+            end,
+        }
+    end
+    local TextWidgetStub = {
+        new = function(_, o)
+            o = o or {}
+            o._kind = "text"
+            function o:setText(t)
+                self.text = t
+            end
+            return o
+        end,
+    }
+    local ProgressWidgetStub = {
+        new = function(_, o)
+            o = o or {}
+            o._kind = "progress"
+            function o:setPercentage(p)
+                self.percentage = p
+            end
+            return o
+        end,
+    }
+    local VerticalGroupStub = {
+        new = function(_, o)
+            o = o or {}
+            o._kind = "vgroup"
+            function o:resetLayout()
+                layout_resets = layout_resets + 1
+            end
+            return o
+        end,
+    }
+    local native_stubs = {
+        ["device"] = {
+            screen = {
+                getWidth = function() return 1072 end,
+                getHeight = function() return 1448 end,
+                scaleBySize = function(_, n) return n end,
+            },
+        },
+        ["ui/widget/container/centercontainer"] = make_widget("center"),
+        ["ui/widget/container/framecontainer"] = make_widget("frame"),
+        ["ui/widget/verticalgroup"] = VerticalGroupStub,
+        ["ui/widget/verticalspan"] = make_widget("span"),
+        ["ui/widget/textwidget"] = TextWidgetStub,
+        ["ui/widget/progresswidget"] = ProgressWidgetStub,
+        ["ui/size"] = {
+            padding = { large = 15, default = 10 },
+            span = { vertical_default = 8, vertical_large = 14 },
+            border = { window = 2, thin = 1 },
+            radius = { window = 8, default = 2 },
+        },
+        ["ui/geometry"] = make_widget("geom"),
+        ["ui/font"] = { getFace = function(_, face) return face end },
+        ["ffi/blitbuffer"] = { COLOR_WHITE = 0, COLOR_BLACK = 1 },
+    }
+    local saved = {}
+    for mod, stub in pairs(native_stubs) do
+        saved[mod] = package.loaded[mod] or false -- pragma: allowlist secret
+        package.loaded[mod] = stub
+    end
+
+    local dlg = ProgressDialog:new{
+        title = "GitHub Sync",
+        text = "Checking connection…",
+        fraction = 0.05,
+        ui_manager = ui_stub,
+    }
+    dlg:show()
+    good = assert_eq(name .. " native mode active", dlg.is_fallback, false) and good -- pragma: allowlist secret
+    good = assert_eq(name .. " native shown once", #shown, 1) and good
+    good = assert_eq(name .. " initial percentage", dlg._progress.percentage, 0.05) and good
+    good = assert_eq(name .. " initial status text", dlg._status.text, "Checking connection…") and good
+
+    dlg:update(0.6, "Syncing… (3/5)")
+    good = assert_eq(name .. " updated percentage", dlg._progress.percentage, 0.6) and good
+    good = assert_eq(name .. " updated status text", dlg._status.text, "Syncing… (3/5)") and good
+    good = assert_eq(name .. " still single native dialog", #shown, 1) and good
+    good = assert_eq(name .. " dirty called", dirty_calls, 1) and good
+    good = assert_eq(name .. " layout reset", layout_resets, 1) and good
+
+    dlg:update(5.0, "Sync complete")
+    good = assert_eq(name .. " update clamps >1", dlg._progress.percentage, 1) and good
+    dlg:update(-2.0)
+    good = assert_eq(name .. " update clamps <0", dlg._progress.percentage, 0) and good
+
+    dlg:close()
+    good = assert_eq(name .. " native closed once", #closed, 1) and good
+    dlg:close()
+    good = assert_eq(name .. " close is idempotent", #closed, 1) and good
+    good = assert_true(name .. " repaints invoked", repaints >= 4) and good
+
+    for mod, prev in pairs(saved) do
+        package.loaded[mod] = prev or nil
+    end
+
+    -- 3. Fallback mode when native widgets are unavailable
+    local orig_info = package.loaded["ui/widget/infomessage"]
+    package.loaded["ui/widget/infomessage"] = make_widget("info")
+    shown, closed = {}, {}
+    local fb = ProgressDialog:new{
+        title = "GitHub Sync",
+        text = "Checking for updates…",
+        fraction = 0.1,
+        ui_manager = ui_stub,
+    }
+    fb:show()
+    good = assert_eq(name .. " fallback mode active", fb.is_fallback, true) and good
+    good = assert_eq(name .. " fallback text", shown[1].text, "GitHub Sync\nChecking for updates…") and good
+    fb:update(0.5, "Updating to v0.3.1…")
+    good = assert_eq(name .. " fallback closed previous", #closed, 1) and good
+    good = assert_eq(name .. " fallback updated text", shown[2].text, "GitHub Sync\nUpdating to v0.3.1…") and good
+    fb:close()
+    good = assert_eq(name .. " fallback closed on close", #closed, 2) and good
+    package.loaded["ui/widget/infomessage"] = orig_info
+
+    if good then ok(name) end
+end
+
+local function test_tools_menu_pinning_and_slim_menu()
+    local name = "tools menu pins GitHub Sync to top of page 1 and slims top-level menu to 3 items"
+    local good = true
+
+    local orig_fm = package.loaded["ui/elements/filemanager_menu_order"]
+    local orig_rd = package.loaded["ui/elements/reader_menu_order"]
+
+    local success, err = with_plugin(function(plugin)
+        -- 1. Safe when KOReader menu_order modules are absent.
+        package.loaded["ui/elements/filemanager_menu_order"] = nil
+        package.loaded["ui/elements/reader_menu_order"] = nil
+        local ok_missing, err_missing = pcall(plugin.pinToToolsMenu)
+        good = assert_true(name .. " missing menu_order safe", ok_missing, tostring(err_missing)) and good
+
+        -- 2. Inserts at index 1 in both filemanager and reader tools tables, idempotently.
+        local fm_order = { tools = { "statistics", "readtimer", "calibre" } }
+        local rd_order = { tools = { "statistics", "githubsync", "readtimer" } }
+        package.loaded["ui/elements/filemanager_menu_order"] = fm_order
+        package.loaded["ui/elements/reader_menu_order"] = rd_order
+
+        plugin.pinToToolsMenu()
+        plugin.pinToToolsMenu()
+        good = assert_eq(name .. " fm index 1", fm_order.tools[1], "githubsync") and good
+        good = assert_eq(name .. " fm no duplicate", #fm_order.tools, 4) and good
+        good = assert_eq(name .. " rd moved to index 1", rd_order.tools[1], "githubsync") and good
+        good = assert_eq(name .. " rd no duplicate", #rd_order.tools, 3) and good
+
+        -- 3. Slimmed-down menu when NOT configured: Sign in with GitHub, Check for plugin update, Settings.
+        plugin.loadConfig = function() return Config.normalize({}) end
+        local items = {}
+        plugin:addToMainMenu(items)
+        good = assert_eq(name .. " sorting_hint tools", items.githubsync.sorting_hint, "tools") and good
+        local uncfg_menu = items.githubsync.sub_item_table_func()
+        good = assert_eq(name .. " unconfigured has 3 items", #uncfg_menu, 3) and good
+        good = assert_eq(name .. " unconfigured item 1", uncfg_menu[1].text, "Sign in with GitHub") and good
+        good = assert_contains(name .. " unconfigured item 2", uncfg_menu[2].text_func(), "Check for plugin update") and good
+        good = assert_eq(name .. " unconfigured item 3", uncfg_menu[3].text, "Settings") and good
+
+        -- 4. Slimmed-down menu when configured: Sync now, Check for plugin update, Settings.
+        plugin.loadConfig = function()
+            return Config.normalize({ owner = "niklas", repo = "books", token = "ghu_real_token" })
+        end
+        local cfg_menu = items.githubsync.sub_item_table_func()
+        good = assert_eq(name .. " configured has 3 items", #cfg_menu, 3) and good
+        good = assert_eq(name .. " configured item 1", cfg_menu[1].text, "Sync now") and good
+        good = assert_contains(name .. " configured item 2", cfg_menu[2].text_func(), "Check for plugin update") and good
+        good = assert_eq(name .. " configured item 3", cfg_menu[3].text, "Settings") and good
+
+        -- 5. Settings contains Account & repository submenu and Diagnostics submenu.
+        local settings_items = cfg_menu[3].sub_item_table
+        good = assert_eq(name .. " settings item 1 Account & repository", settings_items[1].text, "Account & repository") and good
+        good = assert_eq(name .. " account submenu count", #settings_items[1].sub_item_table, 3) and good
+        local diag = settings_items[#settings_items]
+        good = assert_eq(name .. " diagnostics submenu", diag.text, "Diagnostics") and good
+        good = assert_eq(name .. " diagnostics count", #diag.sub_item_table, 3) and good
+        good = assert_eq(name .. " diag 1", diag.sub_item_table[1].text, "Test connection") and good
+        good = assert_eq(name .. " diag 2", diag.sub_item_table[2].text, "Last sync status") and good
+        good = assert_eq(name .. " diag 3", diag.sub_item_table[3].text, "Reload config file") and good
+    end)
+
+    package.loaded["ui/elements/filemanager_menu_order"] = orig_fm
+    package.loaded["ui/elements/reader_menu_order"] = orig_rd
+    good = assert_true(name .. " runs", success, tostring(err)) and good
+    if good then ok(name) end
+end
+
 -- Run
 test_config_defaults_and_override()
 test_config_plugin_fallback()
 test_base64()
 test_parser_and_highlights()
 test_sha256()
+test_sha256_large_payloads()
 test_json_roundtrip()
 test_github_api_and_diff()
 test_mirror_delete_safety()
@@ -2053,6 +2386,9 @@ test_manual_sync_ui()
 test_sync_result_formatting()
 test_manual_update_ui()
 test_dispatcher_action_and_gesture_sync()
+test_updater_never_shows_commit_sha()
+test_progress_dialog_native_and_fallback()
+test_tools_menu_pinning_and_slim_menu()
 
 io.stdout:write(string.format("\n%d passed, %d failed\n", passed, failed))
 if failed > 0 then

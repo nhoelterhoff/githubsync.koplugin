@@ -56,6 +56,7 @@ function SyncEngine:load_state()
         last_result = nil,
         last_error = nil,
         plugin_commit_sha = nil,
+        plugin_version = nil,
         last_update_check = nil,
     }
     if self.state_path and Fs.is_file(self.state_path) then
@@ -70,6 +71,7 @@ function SyncEngine:load_state()
                 state.last_result = decoded.last_result
                 state.last_error = decoded.last_error
                 state.plugin_commit_sha = decoded.plugin_commit_sha
+                state.plugin_version = decoded.plugin_version
                 state.last_update_check = decoded.last_update_check
             end
         end
