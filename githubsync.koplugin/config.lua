@@ -21,6 +21,7 @@ Config.DEFAULTS = {
     branch = "main",
     token = "",
     github_app_client_id = "",
+    api_base = "",
     epubs_path = "epubs",
     highlights_path = "highlights",
     metadata_path = "metadata",
@@ -129,6 +130,16 @@ function Config.normalize(raw, opts)
     cfg.branch = as_string(raw.branch, cfg.branch)
     cfg.token = as_string(raw.token, cfg.token)
     cfg.github_app_client_id = as_string(raw.github_app_client_id, cfg.github_app_client_id)
+    local raw_api_base = as_string(raw.api_base, "")
+    if raw_api_base == "" then
+        raw_api_base = as_string(raw.github_api_base, "")
+    end
+    raw_api_base = raw_api_base:match("^%s*(.-)%s*$"):gsub("/+$", "")
+    if raw_api_base:match("^https?://[^%s]+$") then
+        cfg.api_base = raw_api_base
+    else
+        cfg.api_base = ""
+    end
     cfg.epubs_path = as_string(raw.epubs_path, cfg.epubs_path):gsub("^/+", ""):gsub("/+$", "")
     cfg.highlights_path = as_string(raw.highlights_path, cfg.highlights_path):gsub("^/+", ""):gsub("/+$", "")
     cfg.metadata_path = as_string(raw.metadata_path, cfg.metadata_path):gsub("^/+", ""):gsub("/+$", "")

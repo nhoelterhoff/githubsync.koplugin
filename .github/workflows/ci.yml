@@ -115,3 +115,34 @@ jobs:
             python3 "$dir/.claude/skills/$skill/scripts/to_epub.py" fetch-rss --help > /dev/null
             test -s "$dir/.claude/skills/$skill/references/sources-and-routine.md"
           done
+
+  e2e-koreader:
+    name: e2e-koreader
+    runs-on: ubuntu-latest
+    env:
+      KOREADER_VERSION: v2026.07.1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Xvfb and SDL2 runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb libsdl2-2.0-0 xz-utils
+
+      - name: Cache KOReader Linux release
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/githubsync-e2e/koreader
+          key: koreader-linux-x86_64-${{ env.KOREADER_VERSION }}
+
+      - name: Run headless KOReader E2E tests
+        run: E2E_ARTIFACTS_DIR=e2e-artifacts bash tests/e2e/run_koreader_e2e.sh
+
+      - name: Upload E2E logs and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: koreader-e2e-artifacts
+          path: e2e-artifacts/
+          if-no-files-found: ignore
