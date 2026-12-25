@@ -1965,6 +1965,59 @@ local function test_manual_update_ui()
     if good then ok(name) end
 end
 
+local function test_dispatcher_action_and_gesture_sync()
+    local name = "dispatcher registers GitHub Sync: Sync now and onGitHubSyncNow runs manual sync"
+    local tmp = tempdir()
+    local mock = MockGitHub:new()
+    mock:put_local("epubs/Morning Read.epub", "MORNING")
+    local engine = make_engine(tmp, mock, { auto_update = false }) -- pragma: allowlist secret
+    local good = true
+
+    local orig_dispatcher = package.loaded["dispatcher"]
+    local registered = {}
+    package.loaded["dispatcher"] = {
+        registerAction = function(_, action_id, opts)
+            registered[#registered + 1] = { id = action_id, opts = opts }
+        end,
+    }
+
+    local success, err = with_plugin(function(plugin, ui)
+        package.loaded["datastorage"].getSettingsDir = function() return tmp end
+        package.loaded["luasettings"].open = function()
+            return { readSetting = function() return nil end, flush = function() end }
+        end
+        plugin.ui = { menu = { registerToMainMenu = function() end } }
+
+        plugin:init()
+        good = assert_eq(name .. " registered once on init", #registered, 1) and good
+        good = assert_eq(name .. " action id", registered[1] and registered[1].id, "githubsync_sync_now") and good
+        local opts = registered[1] and registered[1].opts or {}
+        good = assert_eq(name .. " category", opts.category, "none") and good
+        good = assert_eq(name .. " event", opts.event, "GitHubSyncNow") and good
+        good = assert_eq(name .. " title", opts.title, "GitHub Sync: Sync now") and good
+        good = assert_eq(name .. " general", opts.general, true) and good
+
+        -- Triggering the Dispatcher event runs the full interactive manual sync flow.
+        plugin.makeEngine = function() return engine end
+        local handled = plugin:onGitHubSyncNow()
+        good = assert_eq(name .. " returns true", handled, true) and good
+        good = assert_eq(name .. " progress shown", ui.shown[1], "Syncing with GitHub…\nListing remote EPUBs…") and good
+        good = assert_eq(name .. " result dialog open", #ui.open, 1) and good
+        good = assert_contains(name .. " downloaded 1", ui.open[1].text, "Downloaded: 1") and good
+        good = assert_eq(name .. " refreshed file browser", ui.refreshes, 1) and good
+
+        -- Missing dispatcher module must not throw.
+        package.loaded["dispatcher"] = nil
+        local no_disp_ok, no_disp_err = pcall(plugin.onDispatcherRegisterActions, plugin)
+        good = assert_true(name .. " missing dispatcher safe", no_disp_ok, tostring(no_disp_err)) and good
+    end)
+
+    package.loaded["dispatcher"] = orig_dispatcher
+    good = assert_true(name .. " runs", success, tostring(err)) and good
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
 -- Run
 test_config_defaults_and_override()
 test_config_plugin_fallback()
@@ -1999,6 +2052,7 @@ test_updater_progress_events()
 test_manual_sync_ui()
 test_sync_result_formatting()
 test_manual_update_ui()
+test_dispatcher_action_and_gesture_sync()
 
 io.stdout:write(string.format("\n%d passed, %d failed\n", passed, failed))
 if failed > 0 then

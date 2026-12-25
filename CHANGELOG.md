@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
+### Added
+
+- KOReader Gesture Manager / Dispatcher action **GitHub Sync: Sync now** (`githubsync_sync_now` / `GitHubSyncNow`), letting you bind a corner tap or swipe to trigger interactive manual sync with live progress and File Browser refresh.
+- Crisp black-and-white e-ink cover generation in `skills/install-githubsync/scripts/to_epub.py` (Pillow grayscale PNG when available, with a zero-dependency pure-Python SVG fallback): magazine/newspaper card covers for single articles (source, bold title, date, reading time) and broadsheet front-page covers for Daily Editions (masthead, formatted date, story count & total read time, top headlines list).
+- Newspaper-style Daily Edition bundle mode (`--newspaper` on `convert` and `prepare`, plus `--manifest` on `convert` and `--no-cover` to omit covers) compiling multiple articles into one dated EPUB with a clickable Front Page index, per-story headers & reading-time badges, and both EPUB 3 `nav.xhtml` and EPUB 2 `toc.ncx` so KOReader renders chapter ticks for every story.
+- Upgraded monochrome newspaper/editorial EPUB CSS optimized for e-ink screens.
+- Documentation for Gesture Manager sync shortcuts, Daily Edition bundling, and recommended KOReader companion plugins (**Project: Title**, **KOAssistant**) and built-in reading features.
+
 ## [0.2.2] - 2026-12-24
 
 ### Added
@@ -62,7 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automatic plugin self-updater supporting both `releases` (default) and `main` update channels, with `loadfile()` syntax validation and protection for `githubsync_config.lua`.
 - Offline unit test suite running under both Lua 5.4 and LuaJIT, `luacheck` linting, and release packaging workflow.
 
-[Unreleased]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/nhoelterhoff/githubsync.koplugin/compare/v0.1.0...v0.2.0

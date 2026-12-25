@@ -119,6 +119,41 @@ To keep a finished book on the reader, set `archive_on_read = false` or turn off
 
 Automatic sync runs on Wi-Fi connect, resume, and book close, at most once per `min_sync_interval_sec` (default 1800). If the device is offline, automatic sync skips quietly and waits for Wi-Fi. It does not open the "Connecting to Wi-Fi" dialog.
 
+### One-tap sync via Gesture Manager
+
+The plugin registers a KOReader Dispatcher action named **GitHub Sync: Sync now** (`githubsync_sync_now`), so you can trigger a manual sync from anywhere without opening the menu:
+
+1. Open **Top menu → Taps and gestures → Gesture manager**.
+2. Pick a gesture (for example **Tap corner → Top-right** or a two-finger swipe).
+3. Choose **General → GitHub Sync: Sync now**.
+
+## Newspaper Daily Editions & e-ink covers (`to_epub.py`)
+
+The bundled converter at [`skills/install-githubsync/scripts/to_epub.py`](skills/install-githubsync/scripts/to_epub.py) turns web articles, HTML, Markdown, and plain text into clean e-ink EPUB 3 files with crisp black-and-white covers (high-contrast SVG out of the box, or grayscale PNG when Pillow is installed) and newspaper/editorial typography:
+
+- **Single articles:** generates a magazine/newspaper card cover with publication/source, bold title, date, and estimated reading time (`12 min read`). Pass `--no-cover` to omit the cover.
+- **Daily Edition bundle (`--newspaper`):** compiles multiple articles (URLs, local files, or `--manifest`) into a single dated newspaper EPUB with a broadsheet front-page cover, clickable Front Page index, per-story headers & reading-time badges, and both EPUB 3 `nav.xhtml` and EPUB 2 `toc.ncx` so KOReader displays chapter ticks on the bottom progress bar for every story.
+
+```sh
+python3 skills/install-githubsync/scripts/to_epub.py convert \
+  https://example.com/lead-story ./essay.md ./notes.html \
+  --newspaper --title "The Daily Edition" \
+  --out /path/to/reading-repo/epubs
+```
+
+## Recommended KOReader Setup & Companion Plugins
+
+Pair `githubsync.koplugin` with these plugins and built-in KOReader features for a newspaper-grade reading setup:
+
+- **[Project: Title](https://github.com/joshuacant/ProjectTitle)** — turns the File Browser into a clean cover-grid newsstand UI that showcases the generated e-ink article and Daily Edition covers.
+- **[KOAssistant](https://github.com/zeeyado/koassistant.koplugin)** — highlight any passage while reading to ask AI for explanations, translations, or follow-up questions directly on the e-reader.
+- **Built-in KOReader features worth enabling:**
+  - **2-column landscape mode** (bottom menu → screen rotation + 2-column layout) for a broadsheet newspaper feel on larger e-readers.
+  - **Reading Statistics** (synced automatically to `stats/statistics.sqlite3` when `sync_stats = true`).
+  - **Long-press Wikipedia & offline dictionary lookups** for instant context while reading.
+  - **Gesture Manager** — bind a corner tap or swipe to **GitHub Sync: Sync now** (plus Wi-Fi toggle or frontlight brightness).
+  - **News Downloader** (built-in RSS/Atom plugin) for additional feeds right on the device.
+
 ## Configuration
 
 `githubsync_config.lua` is loaded from the settings folder first, then from the plugin folder. See `config.example.lua` for every field.
