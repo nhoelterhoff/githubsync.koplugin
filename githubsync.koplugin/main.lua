@@ -957,7 +957,8 @@ function GitHubSync:finishDeviceFlowSignIn(auth)
         local who = login and ("@" .. login) or _("GitHub")
         self:showInfo(T(
             _("Signed in as %1.\n\nUsing configured repository: %2/%3 (%4).\n\n"
-                .. "You can switch repositories anytime via Tools → GitHub Sync → Select repository."),
+                .. "You can switch repositories anytime via "
+                .. "Tools → GitHub Sync → Settings → Account & repository → Select repository."),
             who,
             cfg.owner,
             cfg.repo,
