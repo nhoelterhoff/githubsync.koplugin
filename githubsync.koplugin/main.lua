@@ -23,6 +23,7 @@ local Auth = require("auth")
 local Compat = require("compat")
 local Config = require("config")
 local GitHubAPI = require("github_api")
+local ProgressDialog = require("progress_dialog")
 local SyncEngine = require("sync_engine")
 local Updater = require("updater")
 local Fs = require("fsutil")
@@ -33,6 +34,30 @@ local GitHubSync = WidgetContainer:extend{
 }
 
 local MAX_ERRORS_SHOWN = 6
+local MENU_KEY = "githubsync"
+
+local function pin_in_order_table(mod_name, key)
+    local ok, order = pcall(require, mod_name)
+    if not ok or type(order) ~= "table" or type(order.tools) ~= "table" then
+        return false -- pragma: allowlist secret
+    end
+    for i = 1, #order.tools do
+        if order.tools[i] == key then
+            if i ~= 1 then
+                table.remove(order.tools, i)
+                table.insert(order.tools, 1, key)
+            end
+            return true
+        end
+    end
+    table.insert(order.tools, 1, key)
+    return true
+end
+
+function GitHubSync.pinToToolsMenu()
+    pin_in_order_table("ui/elements/filemanager_menu_order", MENU_KEY)
+    pin_in_order_table("ui/elements/reader_menu_order", MENU_KEY)
+end
 
 local function safe_call(fn, ...)
     local ok, a, b, c = pcall(fn, ...)
@@ -61,11 +86,12 @@ function GitHubSync:init()
     self.state_path = Fs.join(DataStorage:getSettingsDir(), "githubsync_state.json")
     self.settings = LuaSettings:open(self.settings_file)
     self.ui.menu:registerToMainMenu(self)
+    self.pinToToolsMenu()
     self:onDispatcherRegisterActions()
     self.syncing = false
     self.updating = false
     self.update_applied = nil
-    self._progress_widget = nil
+    self._progress_dialog = nil
     self._auth_session = nil
     self._auth_cancelled = false
     self._auth_poll_cb = nil
@@ -190,32 +216,44 @@ function GitHubSync:forceRePaint()
 end
 
 function GitHubSync:closeProgress()
-    if self._progress_widget then
-        pcall(UIManager.close, UIManager, self._progress_widget)
-        self._progress_widget = nil
+    if self._progress_dialog then
+        pcall(self._progress_dialog.close, self._progress_dialog)
+        self._progress_dialog = nil
     end
 end
 
-function GitHubSync:showProgress(text)
-    self:closeProgress()
-    self._progress_widget = InfoMessage:new{ text = text }
-    UIManager:show(self._progress_widget)
-    self:forceRePaint()
+function GitHubSync:showProgress(fraction, text, title)
+    if not self._progress_dialog then
+        self._progress_dialog = ProgressDialog:new{
+            title = title or _("GitHub Sync"),
+            text = text or "",
+            fraction = fraction or 0,
+            ui_manager = UIManager,
+        }
+        self._progress_dialog:show()
+        return
+    end
+    self._progress_dialog:update(fraction, text)
 end
 
---- Run fn(on_progress) and always close the progress widget, even if fn throws.
+--- Run fn(on_progress, dialog) and always close the progress dialog, even if fn throws.
 -- on_progress is nil unless visible is set. Returns the same values as pcall.
-function GitHubSync:runWithProgress(visible, formatter, fn)
+function GitHubSync:runWithProgress(visible, progress_opts, fn)
     local on_progress
+    local dialog
     if visible then
+        local title = progress_opts.title or _("GitHub Sync")
+        self:showProgress(progress_opts.initial_fraction or 0, progress_opts.initial_text or "", title)
+        dialog = self._progress_dialog
+        local formatter = progress_opts.formatter
         on_progress = function(info)
-            local text = formatter(info)
-            if text then
-                self:showProgress(text)
+            local fraction, text = formatter(info)
+            if fraction ~= nil or text ~= nil then
+                self:showProgress(fraction, text, title)
             end
         end
     end
-    local ok, a, b = pcall(fn, on_progress)
+    local ok, a, b = pcall(fn, on_progress, dialog)
     self:closeProgress()
     return ok, a, b
 end
@@ -227,49 +265,67 @@ function GitHubSync:showResult(text)
 end
 
 function GitHubSync.formatSyncProgress(info)
-    local detail
-    if info.stage == "listing" then
-        detail = _("Listing remote EPUBs…")
-    elseif info.stage == "downloading" then
-        detail = T(_("Downloading %1 / %2:\n%3"), info.current, info.total, info.file)
-    elseif info.stage == "highlights" then
-        detail = _("Backing up highlights…")
-    elseif info.stage == "archiving" then
-        detail = T(_("Archiving finished book %1 / %2:\n%3"), info.current, info.total, info.file)
-    elseif info.stage == "deleting" then
-        detail = T(_("Removing local book %1 / %2:\n%3"), info.current, info.total, info.file)
-    elseif info.stage == "stats" then
-        detail = _("Backing up reading stats…")
-    else
-        return nil
+    if type(info) ~= "table" then
+        return nil, nil
     end
-    return _("Syncing with GitHub…") .. "\n" .. detail
+    local total = math.max(tonumber(info.total) or 1, 1)
+    local current = math.min(math.max(tonumber(info.current) or 0, 0), total)
+    if info.stage == "listing" then
+        return 0.15, _("Listing books…")
+    elseif info.stage == "downloading" then
+        local fraction = 0.20 + 0.45 * (current / total)
+        return fraction, T(_("Syncing… (%1/%2)"), current, total)
+    elseif info.stage == "highlights" then
+        return 0.72, _("Backing up highlights…")
+    elseif info.stage == "archiving" then
+        local fraction = 0.75 + 0.10 * (current / total)
+        return fraction, T(_("Archiving books… (%1/%2)"), current, total)
+    elseif info.stage == "deleting" then
+        local fraction = 0.85 + 0.05 * (current / total)
+        return fraction, T(_("Removing local books… (%1/%2)"), current, total)
+    elseif info.stage == "stats" then
+        return 0.94, _("Backing up reading stats…")
+    elseif info.stage == "done" then
+        return 1.0, _("Sync complete")
+    end
+    return nil, nil
+end
+
+local function format_update_target(from_ver, to_ver)
+    local from_label = Updater.format_version(from_ver)
+    local to_label = Updater.format_version(to_ver)
+    if from_label and to_label and from_label ~= to_label then
+        return T(_("Updating %1 → %2…"), from_label, to_label)
+    elseif to_label then
+        return T(_("Updating to %1…"), to_label)
+    end
+    return _("Updating…")
 end
 
 function GitHubSync.formatUpdateProgress(info)
+    if type(info) ~= "table" then
+        return nil, nil
+    end
     if info.stage == "checking" then
-        local text = _("Checking for GitHub Sync updates…")
-        if info.current_version then
-            text = text .. "\n" .. T(_("Installed version: %1"), "v" .. info.current_version)
-        end
-        return text
-    end
-    local detail
-    if info.stage == "downloading" then
-        detail = T(_("Downloading %1 / %2:\n%3"), info.current, info.total, info.file)
+        return 0.10, _("Checking for updates…")
+    elseif info.stage == "resolved" then
+        return 0.25, format_update_target(info.from_version, info.to_version)
+    elseif info.stage == "downloading" then
+        local total = math.max(tonumber(info.total) or 1, 1)
+        local current = math.min(math.max(tonumber(info.current) or 0, 0), total)
+        local fraction = 0.30 + 0.55 * (current / total)
+        local base = format_update_target(info.from_version, info.to_version)
+        return fraction, T(_("%1 (%2/%3)"), base, current, total)
     elseif info.stage == "applying" then
-        detail = _("Applying update…")
-    else
-        return nil
+        return 0.95, _("Installing update…")
+    elseif info.stage == "done" then
+        local to_label = Updater.format_version(info.to_version)
+        if to_label then
+            return 1.0, T(_("Updated to %1"), to_label)
+        end
+        return 1.0, _("Update complete")
     end
-    local lines = { _("Updating GitHub Sync…") }
-    if info.from_version and info.from_version ~= info.to_version then
-        lines[#lines + 1] = info.from_version .. " → " .. info.to_version
-    else
-        lines[#lines + 1] = info.to_version
-    end
-    lines[#lines + 1] = detail
-    return table.concat(lines, "\n")
+    return nil, nil
 end
 
 function GitHubSync.formatSyncResult(result, download_dir)
@@ -353,8 +409,18 @@ function GitHubSync:runSync(opts)
     end
 
     self.syncing = true
-    local ok, result, sync_err = self:runWithProgress(opts.manual, self.formatSyncProgress, function(on_progress)
-        return engine:sync({ manual = opts.manual, reason = opts.reason, on_progress = on_progress })
+    local sync_progress = {
+        title = _("GitHub Sync"),
+        initial_fraction = 0.05,
+        initial_text = _("Checking connection…"),
+        formatter = self.formatSyncProgress,
+    }
+    local ok, result, sync_err = self:runWithProgress(opts.manual, sync_progress, function(on_progress, dialog)
+        local res, serr = engine:sync({ manual = opts.manual, reason = opts.reason, on_progress = on_progress })
+        if dialog and res and (res.ok or #res.errors > 0) then
+            dialog:update(1.0, _("Sync complete"))
+        end
+        return res, serr
     end)
     self.syncing = false
     if not ok then
@@ -402,8 +468,8 @@ function GitHubSync:makeUpdater()
 end
 
 function GitHubSync:promptRestart(update)
-    local to = update.version or (update.sha and update.sha:sub(1, 7))
-    local from = update.from_version
+    local to = Updater.format_version(update and update.version)
+    local from = Updater.format_version(update and update.from_version)
     local text
     if from and to and from ~= to then
         text = T(_("GitHub Sync updated: %1 → %2.\n\nRestart KOReader now to apply the update?"), from, to)
@@ -455,12 +521,24 @@ function GitHubSync:checkForPluginUpdate(opts)
 
     self.updating = true
     local min_interval = opts.manual and 0 or (updater.config.min_sync_interval_sec or 1800)
-    local ok, res = self:runWithProgress(opts.manual, self.formatUpdateProgress, function(on_progress)
-        return updater:check_and_update({
+    local update_progress = {
+        title = _("GitHub Sync"),
+        initial_fraction = 0.10,
+        initial_text = _("Checking for updates…"),
+        formatter = self.formatUpdateProgress,
+    }
+    local ok, res = self:runWithProgress(opts.manual, update_progress, function(on_progress, dialog)
+        local ures = updater:check_and_update({
             force = opts.manual and true or false, -- pragma: allowlist secret
             min_interval = min_interval,
             on_progress = on_progress,
         })
+        if dialog and ures and ures.updated then
+            local to_label = Updater.format_version(ures.version)
+            local done_text = to_label and T(_("Updated to %1"), to_label) or _("Update complete")
+            dialog:update(1.0, done_text)
+        end
+        return ures
     end)
     self.updating = false
     if not ok then
@@ -472,14 +550,18 @@ function GitHubSync:checkForPluginUpdate(opts)
     end
     if res.updated then
         self.update_applied = res
-        logger.info("GitHub Sync: updated plugin to", res.sha)
+        logger.info("GitHub Sync: updated plugin to", res.version or res.sha)
         self:promptRestart(res)
         return res
     end
     if res.skipped then
         if res.up_to_date and opts.manual then
-            local label = res.version or _("unknown")
-            self:showInfo(T(_("GitHub Sync is up to date (%1)."), label))
+            local label = Updater.format_version(res.version or Updater.read_installed_version(self:pluginDir()))
+            if label then
+                self:showInfo(T(_("GitHub Sync is up to date (%1)."), label))
+            else
+                self:showInfo(_("GitHub Sync is up to date."))
+            end
         end
         return res
     end
@@ -491,9 +573,12 @@ function GitHubSync:checkForPluginUpdate(opts)
         return res
     end
     if res.up_to_date and opts.manual then
-        local short_sha = res.sha and res.sha:sub(1, 7) or "unknown"
-        local label = res.version and (res.version .. " / " .. short_sha) or short_sha
-        self:showInfo(T(_("GitHub Sync is already up to date (%1)."), label))
+        local label = Updater.format_version(res.version or Updater.read_installed_version(self:pluginDir()))
+        if label then
+            self:showInfo(T(_("GitHub Sync is already up to date (%1)."), label))
+        else
+            self:showInfo(_("GitHub Sync is already up to date."))
+        end
     end
     return res
 end
@@ -641,12 +726,7 @@ function GitHubSync:onLastSyncStatus()
         text = text .. "\n" .. T(_("Config: %1"), cfg._source or "defaults")
         text = text .. "\n" .. T(_("Download folder: %1"), cfg.download_dir)
     end
-    local version_label = state.plugin_version or (installed_ver and ("v" .. installed_ver))
-    if version_label and state.plugin_commit_sha then
-        version_label = version_label .. " (" .. tostring(state.plugin_commit_sha):sub(1, 7) .. ")"
-    elseif not version_label and state.plugin_commit_sha then
-        version_label = tostring(state.plugin_commit_sha):sub(1, 7)
-    end
+    local version_label = Updater.format_version(installed_ver or state.plugin_version)
     if version_label then
         text = text .. "\n" .. T(_("Plugin version: %1"), version_label)
     end
@@ -1118,163 +1198,199 @@ function GitHubSync:onSelectRepository()
     end
 end
 
-function GitHubSync:addToMainMenu(menu_items)
-    menu_items.githubsync = {
-        text = _("GitHub Sync"),
-        sorting_hint = "tools",
-        sub_item_table = {
-            {
-                text = _("Sync now"),
-                callback = function()
-                    self:onSyncNow()
-                end,
-            },
-            {
-                text = _("Test connection"),
-                callback = function()
-                    self:onTestConnection()
-                end,
-            },
-            {
-                text_func = function()
-                    local cfg = self:loadConfig()
-                    if cfg and cfg._auth_mode == "device_flow" and cfg._auth_login then
-                        return T(_("Sign in with GitHub (@%1)"), cfg._auth_login)
-                    end
-                    return _("Sign in with GitHub")
-                end,
-                callback = function()
-                    self:onSignInWithGitHub()
-                end,
-            },
-            {
-                text_func = function()
-                    local cfg = self:loadConfig()
-                    if cfg and cfg.owner ~= "" and cfg.repo ~= "" then
-                        return T(_("Select repository (%1/%2)"), cfg.owner, cfg.repo)
-                    end
-                    return _("Select repository")
-                end,
-                callback = function()
-                    self:onSelectRepository()
-                end,
-            },
-            {
-                text = _("Sign out"),
-                enabled_func = function()
-                    local auth = self:makeAuth(self.config)
-                    return auth:is_signed_in()
-                end,
-                callback = function(touchmenu_instance)
-                    self:onSignOut(touchmenu_instance)
-                end,
-            },
-            {
-                text = _("Settings"),
-                sub_item_table = {
-                    {
-                        text = _("Auto-sync"),
-                        checked_func = function()
-                            local cfg = self:loadConfig()
-                            return cfg and cfg.auto_sync
-                        end,
-                        callback = function(touchmenu_instance)
-                            self:toggleOverride("auto_sync", touchmenu_instance)
-                        end,
-                    },
-                    {
-                        text = _("Auto-update plugin"),
-                        checked_func = function()
-                            local cfg = self:loadConfig()
-                            return cfg and cfg.auto_update
-                        end,
-                        callback = function(touchmenu_instance)
-                            self:toggleOverride("auto_update", touchmenu_instance)
-                        end,
-                    },
-                    {
-                        text = _("Archive finished books"),
-                        checked_func = function()
-                            local cfg = self:loadConfig()
-                            return cfg and cfg.archive_on_read
-                        end,
-                        callback = function(touchmenu_instance)
-                            self:toggleOverride("archive_on_read", touchmenu_instance)
-                        end,
-                    },
-                    {
-                        text = _("Mirror delete"),
-                        checked_func = function()
-                            local cfg = self:loadConfig()
-                            return cfg and cfg.mirror_delete
-                        end,
-                        callback = function(touchmenu_instance)
-                            self:toggleOverride("mirror_delete", touchmenu_instance)
-                        end,
-                    },
-                    {
-                        text = _("Back up highlights"),
-                        checked_func = function()
-                            local cfg = self:loadConfig()
-                            return cfg and cfg.sync_highlights
-                        end,
-                        callback = function(touchmenu_instance)
-                            self:toggleOverride("sync_highlights", touchmenu_instance)
-                        end,
-                    },
-                    {
-                        text = _("Back up reading stats"),
-                        checked_func = function()
-                            local cfg = self:loadConfig()
-                            return cfg and cfg.sync_stats
-                        end,
-                        callback = function(touchmenu_instance)
-                            self:toggleOverride("sync_stats", touchmenu_instance)
-                        end,
-                    },
-                    {
-                        text = _("Set download folder"),
-                        keep_menu_open = true,
-                        callback = function(touchmenu_instance)
-                            local ok = pcall(self.chooseDownloadDir, self, touchmenu_instance)
-                            if not ok then
-                                self:editDownloadDirFallback(touchmenu_instance)
-                            end
-                        end,
-                    },
-                    {
-                        text = _("Reset download folder"),
-                        callback = function(touchmenu_instance)
-                            self:resetDownloadDir(touchmenu_instance)
-                        end,
-                    },
-                    {
-                        text = _("Reload config file"),
-                        callback = function()
-                            self:reloadConfig()
-                        end,
-                    },
+function GitHubSync:buildSettingsMenuItems()
+    return {
+        {
+            text = _("Account & repository"),
+            sub_item_table = {
+                {
+                    text_func = function()
+                        local cfg = self:loadConfig()
+                        if cfg and cfg._auth_mode == "device_flow" and cfg._auth_login then
+                            return T(_("Sign in with GitHub (@%1)"), cfg._auth_login)
+                        end
+                        return _("Sign in with GitHub")
+                    end,
+                    callback = function()
+                        self:onSignInWithGitHub()
+                    end,
+                },
+                {
+                    text_func = function()
+                        local cfg = self:loadConfig()
+                        if cfg and cfg.owner ~= "" and cfg.repo ~= "" then
+                            return T(_("Select repository (%1/%2)"), cfg.owner, cfg.repo)
+                        end
+                        return _("Select repository")
+                    end,
+                    callback = function()
+                        self:onSelectRepository()
+                    end,
+                },
+                {
+                    text = _("Sign out"),
+                    enabled_func = function()
+                        local auth = self:makeAuth(self.config)
+                        return auth:is_signed_in()
+                    end,
+                    callback = function(touchmenu_instance)
+                        self:onSignOut(touchmenu_instance)
+                    end,
                 },
             },
-            {
-                text_func = function()
-                    local version = Updater.read_installed_version(self:pluginDir())
-                    if version then
-                        return T(_("Check for plugin update (%1)"), "v" .. version)
-                    end
-                    return _("Check for plugin update")
-                end,
-                callback = function()
-                    self:onCheckForUpdate()
-                end,
-            },
-            {
-                text = _("Last sync status"),
-                callback = function()
-                    self:onLastSyncStatus()
-                end,
+        },
+        {
+            text = _("Auto-sync"),
+            checked_func = function()
+                local cfg = self:loadConfig()
+                return cfg and cfg.auto_sync
+            end,
+            callback = function(touchmenu_instance)
+                self:toggleOverride("auto_sync", touchmenu_instance)
+            end,
+        },
+        {
+            text = _("Auto-update plugin"),
+            checked_func = function()
+                local cfg = self:loadConfig()
+                return cfg and cfg.auto_update
+            end,
+            callback = function(touchmenu_instance)
+                self:toggleOverride("auto_update", touchmenu_instance)
+            end,
+        },
+        {
+            text = _("Archive finished books"),
+            checked_func = function()
+                local cfg = self:loadConfig()
+                return cfg and cfg.archive_on_read
+            end,
+            callback = function(touchmenu_instance)
+                self:toggleOverride("archive_on_read", touchmenu_instance)
+            end,
+        },
+        {
+            text = _("Mirror delete"),
+            checked_func = function()
+                local cfg = self:loadConfig()
+                return cfg and cfg.mirror_delete
+            end,
+            callback = function(touchmenu_instance)
+                self:toggleOverride("mirror_delete", touchmenu_instance)
+            end,
+        },
+        {
+            text = _("Back up highlights"),
+            checked_func = function()
+                local cfg = self:loadConfig()
+                return cfg and cfg.sync_highlights
+            end,
+            callback = function(touchmenu_instance)
+                self:toggleOverride("sync_highlights", touchmenu_instance)
+            end,
+        },
+        {
+            text = _("Back up reading stats"),
+            checked_func = function()
+                local cfg = self:loadConfig()
+                return cfg and cfg.sync_stats
+            end,
+            callback = function(touchmenu_instance)
+                self:toggleOverride("sync_stats", touchmenu_instance)
+            end,
+        },
+        {
+            text = _("Set download folder"),
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                local ok = pcall(self.chooseDownloadDir, self, touchmenu_instance)
+                if not ok then
+                    self:editDownloadDirFallback(touchmenu_instance)
+                end
+            end,
+        },
+        {
+            text = _("Reset download folder"),
+            callback = function(touchmenu_instance)
+                self:resetDownloadDir(touchmenu_instance)
+            end,
+        },
+        {
+            text = _("Diagnostics"),
+            sub_item_table = {
+                {
+                    text = _("Test connection"),
+                    callback = function()
+                        self:onTestConnection()
+                    end,
+                },
+                {
+                    text = _("Last sync status"),
+                    callback = function()
+                        self:onLastSyncStatus()
+                    end,
+                },
+                {
+                    text = _("Reload config file"),
+                    callback = function()
+                        self:reloadConfig()
+                    end,
+                },
             },
         },
+    }
+end
+
+function GitHubSync:buildMainMenuItems()
+    local cfg = self:loadConfig()
+    local configured = cfg and Config.is_configured(cfg) or false -- pragma: allowlist secret
+    local items = {}
+
+    if configured then
+        items[#items + 1] = {
+            text = _("Sync now"),
+            callback = function()
+                self:onSyncNow()
+            end,
+        }
+    else
+        items[#items + 1] = {
+            text = _("Sign in with GitHub"),
+            callback = function()
+                self:onSignInWithGitHub()
+            end,
+        }
+    end
+
+    items[#items + 1] = {
+        text_func = function()
+            local version = Updater.read_installed_version(self:pluginDir())
+            if version then
+                return T(_("Check for plugin update (%1)"), "v" .. version)
+            end
+            return _("Check for plugin update")
+        end,
+        callback = function()
+            self:onCheckForUpdate()
+        end,
+    }
+
+    items[#items + 1] = {
+        text = _("Settings"),
+        sub_item_table = self:buildSettingsMenuItems(),
+    }
+
+    return items
+end
+
+function GitHubSync:addToMainMenu(menu_items)
+    self.pinToToolsMenu()
+    menu_items[MENU_KEY] = {
+        text = _("GitHub Sync"),
+        sorting_hint = "tools",
+        sub_item_table_func = function()
+            return self:buildMainMenuItems()
+        end,
     }
 end
 

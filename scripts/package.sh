@@ -31,6 +31,7 @@ for file in \
     highlights.lua \
     sync_engine.lua \
     updater.lua \
+    progress_dialog.lua \
     config.example.lua
 do
     if [ ! -f "$PLUGIN_SRC/$file" ]; then

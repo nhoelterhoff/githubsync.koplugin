@@ -170,28 +170,41 @@ local function run_e2e()
             local menu_items = {}
             plugin:addToMainMenu(menu_items)
             local root = menu_items.githubsync
+            local sub_items = root
+                and (root.sub_item_table or (root.sub_item_table_func and root.sub_item_table_func()))
             local menu_ok = type(root) == "table"
                 and root.sorting_hint == "tools"
-                and type(root.sub_item_table) == "table"
-                and #root.sub_item_table >= 8
-            local has_sync, has_test, has_update = false, false, false -- pragma: allowlist secret
-            if root and type(root.sub_item_table) == "table" then
-                for i = 1, #root.sub_item_table do
-                    local item = root.sub_item_table[i]
+                and type(sub_items) == "table"
+                and #sub_items == 3
+            local has_sync, has_update, has_settings = false, false, false -- pragma: allowlist secret
+            local has_test_conn = false -- pragma: allowlist secret
+            if type(sub_items) == "table" then
+                for i = 1, #sub_items do
+                    local item = sub_items[i]
                     local label = item.text or (item.text_func and item.text_func()) or ""
                     if label == "Sync now" then
                         has_sync = true
-                    elseif label == "Test connection" then
-                        has_test = true
                     elseif label:find("Check for plugin update", 1, true) then
                         has_update = true
+                    elseif label == "Settings" and type(item.sub_item_table) == "table" then
+                        has_settings = true
+                        for j = 1, #item.sub_item_table do
+                            local sub = item.sub_item_table[j]
+                            if sub.text == "Diagnostics" and type(sub.sub_item_table) == "table" then
+                                for k = 1, #sub.sub_item_table do
+                                    if sub.sub_item_table[k].text == "Test connection" then
+                                        has_test_conn = true
+                                    end
+                                end
+                            end
+                        end
                     end
                 end
             end
             record(
                 "menu_registered",
-                menu_ok and has_sync and has_test and has_update,
-                string.format("items=%d", root and root.sub_item_table and #root.sub_item_table or 0)
+                menu_ok and has_sync and has_update and has_settings and has_test_conn,
+                string.format("items=%d", type(sub_items) == "table" and #sub_items or 0)
             )
 
             local disp_title = Dispatcher:menuTextFunc({ githubsync_sync_now = true })

@@ -12,10 +12,38 @@ end
 
 local band, bxor, bnot, rshift, lshift
 
+local native_ops
+if not (ok_bit and bit) and load then
+    local chunk = load([[
+        return {
+            band = function(a, b) return (a & b) & 0xffffffff end,
+            bxor = function(a, b, c)
+                if c ~= nil then
+                    return (a ~ b ~ c) & 0xffffffff
+                end
+                return (a ~ b) & 0xffffffff
+            end,
+            bnot = function(a) return (~a) & 0xffffffff end,
+            rshift = function(a, n) return ((a & 0xffffffff) >> n) & 0xffffffff end,
+            lshift = function(a, n) return ((a & 0xffffffff) << n) & 0xffffffff end,
+        }
+    ]])
+    if chunk then
+        local ok_native, ops = pcall(chunk)
+        if ok_native and type(ops) == "table" then
+            native_ops = ops
+        end
+    end
+end
+
 if ok_bit and bit then
     band, bxor, bnot = bit.band, bit.bxor, bit.bnot
     rshift = bit.rshift
     lshift = bit.lshift
+elseif native_ops then
+    band, bxor, bnot = native_ops.band, native_ops.bxor, native_ops.bnot
+    rshift = native_ops.rshift
+    lshift = native_ops.lshift
 else
     local function to_u32(n)
         n = n % 4294967296
@@ -97,93 +125,124 @@ local K = {
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 }
 
-function Hash.sha256(msg)
-    msg = msg or ""
-    local len = #msg
-    local bit_len = len * 8
-    local pad_zeros = (55 - (len % 64)) % 64
-    local len_parts = {}
-    -- 64-bit big-endian length; high 32 bits are zero for messages we handle.
+local function build_padding(total_len)
+    local bit_len = total_len * 8
+    local pad_zeros = (55 - (total_len % 64)) % 64
+    local len_bytes = {}
     for i = 7, 0, -1 do
-        len_parts[#len_parts + 1] = string.char(math.floor(bit_len / 2 ^ (i * 8)) % 256)
+        len_bytes[8 - i] = string.char(math.floor(bit_len / 2 ^ (i * 8)) % 256)
     end
-    local full_len = len - (len % 64)
-    local tail = msg:sub(full_len + 1)
-        .. "\128"
-        .. string.rep("\0", pad_zeros)
-        .. table.concat(len_parts)
+    return "\128" .. string.rep("\0", pad_zeros) .. table.concat(len_bytes)
+end
 
-    local h0, h1, h2, h3 = 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a
-    local h4, h5, h6, h7 = 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+local function new_state()
+    return {
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    }
+end
+
+local function compress_blocks(st, data, block_count)
+    local h0, h1, h2, h3 = st[1], st[2], st[3], st[4]
+    local h4, h5, h6, h7 = st[5], st[6], st[7], st[8]
     local w = {}
+    local byte = string.byte
 
-    local function process_blocks(src, src_len)
-        for chunk = 1, src_len, 64 do
-            for i = 0, 15 do
-                local j = chunk + i * 4
-                local b0, b1, b2, b3 = src:byte(j, j + 3)
-                w[i] = u32(
-                    lshift(b0, 24) + lshift(b1, 16) + lshift(b2, 8) + b3
-                )
-            end
-            for i = 16, 63 do
-                local v1, v2 = w[i - 15], w[i - 2]
-                local s0 = bxor(rrotate(v1, 7), rrotate(v1, 18), rshift(v1, 3))
-                local s1 = bxor(rrotate(v2, 17), rrotate(v2, 19), rshift(v2, 10))
-                w[i] = u32(w[i - 16] + s0 + w[i - 7] + s1)
-            end
-
-            local a, b, c, d, e, f, g, h = h0, h1, h2, h3, h4, h5, h6, h7
-            for i = 0, 63 do
-                local S1 = bxor(rrotate(e, 6), rrotate(e, 11), rrotate(e, 25))
-                local ch = bxor(band(e, f), band(bnot(e), g))
-                local temp1 = u32(h + S1 + ch + K[i + 1] + w[i])
-                local S0 = bxor(rrotate(a, 2), rrotate(a, 13), rrotate(a, 22))
-                local maj = bxor(band(a, b), band(a, c), band(b, c))
-                local temp2 = u32(S0 + maj)
-                h = g
-                g = f
-                f = e
-                e = u32(d + temp1)
-                d = c
-                c = b
-                b = a
-                a = u32(temp1 + temp2)
-            end
-
-            h0 = u32(h0 + a)
-            h1 = u32(h1 + b)
-            h2 = u32(h2 + c)
-            h3 = u32(h3 + d)
-            h4 = u32(h4 + e)
-            h5 = u32(h5 + f)
-            h6 = u32(h6 + g)
-            h7 = u32(h7 + h)
+    for block = 0, block_count - 1 do
+        local base = block * 64 + 1
+        for i = 0, 15 do
+            local j = base + i * 4
+            local b1, b2, b3, b4 = byte(data, j, j + 3)
+            w[i] = u32(lshift(b1, 24) + lshift(b2, 16) + lshift(b3, 8) + b4)
         end
+        for i = 16, 63 do
+            local v1, v2 = w[i - 15], w[i - 2]
+            local s0 = bxor(rrotate(v1, 7), rrotate(v1, 18), rshift(v1, 3))
+            local s1 = bxor(rrotate(v2, 17), rrotate(v2, 19), rshift(v2, 10))
+            w[i] = u32(w[i - 16] + s0 + w[i - 7] + s1)
+        end
+
+        local a, b, c, d, e, f, g, h = h0, h1, h2, h3, h4, h5, h6, h7
+        for i = 0, 63 do
+            local S1 = bxor(rrotate(e, 6), rrotate(e, 11), rrotate(e, 25))
+            local ch = bxor(band(e, f), band(bnot(e), g))
+            local temp1 = u32(h + S1 + ch + K[i + 1] + w[i])
+            local S0 = bxor(rrotate(a, 2), rrotate(a, 13), rrotate(a, 22))
+            local maj = bxor(band(a, b), band(a, c), band(b, c))
+            local temp2 = u32(S0 + maj)
+            h = g
+            g = f
+            f = e
+            e = u32(d + temp1)
+            d = c
+            c = b
+            b = a
+            a = u32(temp1 + temp2)
+        end
+
+        h0 = u32(h0 + a)
+        h1 = u32(h1 + b)
+        h2 = u32(h2 + c)
+        h3 = u32(h3 + d)
+        h4 = u32(h4 + e)
+        h5 = u32(h5 + f)
+        h6 = u32(h6 + g)
+        h7 = u32(h7 + h)
     end
 
-    if full_len > 0 then
-        process_blocks(msg, full_len)
-    end
-    process_blocks(tail, #tail)
+    st[1], st[2], st[3], st[4] = h0, h1, h2, h3
+    st[5], st[6], st[7], st[8] = h4, h5, h6, h7
+end
 
+local function format_state(st)
     return string.format(
         "%08x%08x%08x%08x%08x%08x%08x%08x",
-        h0, h1, h2, h3, h4, h5, h6, h7
+        st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8]
     )
 end
+
+function Hash.sha256(msg)
+    msg = msg or ""
+    local st = new_state()
+    local len = #msg
+    local full_blocks = math.floor(len / 64)
+    if full_blocks > 0 then
+        compress_blocks(st, msg, full_blocks)
+    end
+    local tail = msg:sub(full_blocks * 64 + 1) .. build_padding(len)
+    compress_blocks(st, tail, #tail / 64)
+    return format_state(st)
+end
+
+local FILE_CHUNK_SIZE = 65536
 
 function Hash.file(path)
     local f, err = io.open(path, "rb")
     if not f then
         return nil, err
     end
-    local data = f:read("*a")
-    f:close()
-    if not data then
-        return nil, "unable to read " .. tostring(path)
+    local st = new_state()
+    local total_len = 0
+    local rem = ""
+    while true do
+        local chunk = f:read(FILE_CHUNK_SIZE)
+        if not chunk or #chunk == 0 then
+            break
+        end
+        total_len = total_len + #chunk
+        local buf = rem == "" and chunk or (rem .. chunk)
+        local full_blocks = math.floor(#buf / 64)
+        if full_blocks > 0 then
+            compress_blocks(st, buf, full_blocks)
+            rem = buf:sub(full_blocks * 64 + 1)
+        else
+            rem = buf
+        end
     end
-    return Hash.sha256(data)
+    f:close()
+    local tail = rem .. build_padding(total_len)
+    compress_blocks(st, tail, #tail / 64)
+    return format_state(st)
 end
 
 return Hash

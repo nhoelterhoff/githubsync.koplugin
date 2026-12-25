@@ -108,6 +108,13 @@ function Updater:make_api(use_token)
     }, self.http_request)
 end
 
+function Updater.parse_version(raw)
+    if type(raw) ~= "string" then
+        return nil
+    end
+    return raw:match('version%s*=%s*"([^"]+)"') or raw:match("version%s*=%s*'([^']+)'")
+end
+
 function Updater.read_installed_version(plugin_dir)
     if not plugin_dir or plugin_dir == "" then
         return nil
@@ -117,11 +124,7 @@ function Updater.read_installed_version(plugin_dir)
         return nil
     end
     local raw = Fs.read(meta_path)
-    if type(raw) ~= "string" then
-        return nil
-    end
-    local ver = raw:match('version%s*=%s*"([^"]+)"') or raw:match("version%s*=%s*'([^']+)'")
-    return ver
+    return Updater.parse_version(raw)
 end
 
 function Updater:fetch_latest_release()
@@ -247,9 +250,7 @@ local function version_label(version)
     return (tostring(version):gsub("^(%d)", "v%1"))
 end
 
-local function short_sha(sha)
-    return sha and tostring(sha):sub(1, 7) or nil
-end
+Updater.format_version = version_label
 
 --- opts.on_progress (optional) receives { stage, ... } tables while an update runs.
 function Updater:check_and_update(opts)
@@ -287,6 +288,7 @@ function Updater:check_and_update(opts)
     end
 
     local installed_ver = Updater.read_installed_version(self.plugin_dir)
+    local from_label = version_label(installed_ver)
     report({ stage = "checking", current_version = installed_ver })
 
     local channel = (cfg.update_channel or Config.DEFAULTS.update_channel or "releases"):lower()
@@ -304,7 +306,7 @@ function Updater:check_and_update(opts)
                     up_to_date = true,
                     skipped = true,
                     reason = "no published release yet",
-                    version = Updater.read_installed_version(self.plugin_dir),
+                    version = from_label,
                 }
             end
             return {
@@ -337,9 +339,10 @@ function Updater:check_and_update(opts)
     end
 
     if state.plugin_commit_sha and state.plugin_commit_sha == latest_sha then
+        local current_label = version_label(release_tag or installed_ver)
         state.last_update_check = now()
-        if release_tag then
-            state.plugin_version = release_tag
+        if current_label then
+            state.plugin_version = current_label
         end
         self:save_state(state)
         return {
@@ -347,20 +350,11 @@ function Updater:check_and_update(opts)
             updated = false,
             up_to_date = true,
             sha = latest_sha,
-            version = release_tag or Updater.read_installed_version(self.plugin_dir),
+            version = current_label,
         }
     end
 
-    -- _meta.lua often keeps the same version between commits, so the main channel
-    -- identifies both ends of the update by commit SHA instead.
-    local from_label, to_label
-    if release_tag then
-        from_label = version_label(installed_ver) or short_sha(state.plugin_commit_sha)
-        to_label = version_label(release_tag)
-    else
-        from_label = short_sha(state.plugin_commit_sha) or version_label(installed_ver)
-        to_label = short_sha(latest_sha)
-    end
+    local to_label = version_label(release_tag)
 
     local files, list_err = self:list_plugin_files(api, latest_sha)
     if not files then
@@ -392,6 +386,33 @@ function Updater:check_and_update(opts)
         }
     end
 
+    -- On the main channel, pre-fetch _meta.lua into staging so UI progress and
+    -- restart prompts show the semantic version (vX.Y.Z) rather than a commit SHA.
+    local meta_pre_downloaded = false -- pragma: allowlist secret
+    if not to_label then
+        for i = 1, #files do
+            if files[i].rel == "_meta.lua" then
+                local staged_meta = Fs.join(stage_dir, "_meta.lua")
+                if not Fs.is_within(staged_meta, stage_dir) then
+                    return abort("unsafe staging path: _meta.lua")
+                end
+                local dl_ok, dl_err = api:download_file(files[i].path, staged_meta, latest_sha)
+                if not dl_ok then
+                    return abort("download failed for _meta.lua: " .. tostring(dl_err))
+                end
+                meta_pre_downloaded = true
+                to_label = version_label(Updater.read_installed_version(stage_dir)) or from_label
+                break
+            end
+        end
+    end
+
+    report({
+        stage = "resolved",
+        from_version = from_label,
+        to_version = to_label,
+    })
+
     -- 1. Download all plugin files into the staging directory at the exact commit SHA.
     for i = 1, #files do
         local file = files[i]
@@ -407,9 +428,11 @@ function Updater:check_and_update(opts)
             total = #files,
             file = file.rel,
         })
-        local dl_ok, dl_err = api:download_file(file.path, staged_path, latest_sha)
-        if not dl_ok then
-            return abort("download failed for " .. file.rel .. ": " .. tostring(dl_err))
+        if not (meta_pre_downloaded and file.rel == "_meta.lua") then
+            local dl_ok, dl_err = api:download_file(file.path, staged_path, latest_sha)
+            if not dl_ok then
+                return abort("download failed for " .. file.rel .. ": " .. tostring(dl_err))
+            end
         end
     end
 
@@ -444,8 +467,9 @@ function Updater:check_and_update(opts)
 
     local previous_sha = state.plugin_commit_sha
     state.plugin_commit_sha = latest_sha
-    if release_tag then
-        state.plugin_version = release_tag
+    local installed_after = to_label or version_label(Updater.read_installed_version(self.plugin_dir))
+    if installed_after then
+        state.plugin_version = installed_after
     end
     state.last_update_check = now()
     self:save_state(state)
@@ -455,7 +479,7 @@ function Updater:check_and_update(opts)
         updated = true,
         sha = latest_sha,
         from_version = from_label,
-        version = to_label,
+        version = installed_after,
         previous_sha = previous_sha,
         files_updated = #files,
     }

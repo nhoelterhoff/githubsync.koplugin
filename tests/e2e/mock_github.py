@@ -26,8 +26,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 READING_REPO = "e2e-owner/e2e-library"
 PLUGIN_REPO = "e2e-owner/githubsync.koplugin"
-PLUGIN_RELEASE_TAG = "v0.3.0-e2e"
-PLUGIN_COMMIT_SHA = "e2e0000000000000000000000000000000000300"
+PLUGIN_RELEASE_TAG = "v0.3.1-e2e"
+PLUGIN_COMMIT_SHA = "e2e0000000000000000000000000000000000310"
 
 
 def git_blob_sha(data: bytes) -> str:
