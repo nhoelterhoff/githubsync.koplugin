@@ -1,6 +1,6 @@
 ---
 name: install-githubsync
-description: Step-by-step playbook for AI agents to install and configure githubsync.koplugin on a user's KOReader e-reader (Kindle, Kobo, PocketBook, or Android).
+description: Step-by-step playbook for AI agents to install and configure githubsync.koplugin on a user's KOReader e-reader (Kindle, Kobo, PocketBook, or Android), then connect newsletters, X bookmarks and RSS feeds and schedule a daily edition in Grok Bot, Claude Code, Codex, Langdock or GitHub Actions.
 ---
 
 # Install `githubsync.koplugin` for KOReader
@@ -217,6 +217,29 @@ python3 scripts/to_epub.py record \
 ```
 
 Remove `prepared.json` from `epubs/` (or write `--out-dir` to a staging directory and copy only `*.epub` into `epubs/`) so only `.epub` files are committed to the reading repo.
+
+### RSS / Atom feeds (`--rss`, `fetch-rss`)
+
+`convert` and `prepare` accept `--rss <feed>` (repeatable), and manifests accept `{"kind": "rss", "url": "<feed>"}` items:
+
+```sh
+python3 scripts/to_epub.py prepare --rss https://example.com/feed.xml --state-file ./sent.json --out-dir ./out \
+  --newspaper --since-hours 48
+```
+
+`fetch-rss <feed>... --out manifest.json` writes new entries to a manifest instead, so they can be combined with other sources.
+
+## Connect sources and schedule the daily routine
+
+Once **Sync now** works, offer the user a daily edition built from their own sources. Follow [`references/sources-and-routine.md`](references/sources-and-routine.md):
+
+1. Keep `feeds.json` and `sent.json` in the root of the private reading repository. Without a saved `sent.json`, every run delivers the same stories again.
+2. Connect and test each source: email newsletters, X bookmarks and threads, RSS feeds (section 2).
+3. Fill in the routine prompt (section 4) with the **KOReader** delivery line. The branch must be the one the plugin syncs.
+4. Create one schedule in the user's agent (section 5), or use GitHub Actions for feeds only (section 6).
+5. Run it twice by hand. The first run adds an edition and the second reports no new stories. Then run **Sync now** on the reader, and check the first scheduled run.
+
+If the user has a stock Kindle without KOReader, use the `setup-kindle-email` skill instead.
 
 ## Recommended KOReader Setup & Companion Plugins
 

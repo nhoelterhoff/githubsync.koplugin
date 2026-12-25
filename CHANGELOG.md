@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Native e-ink modal progress bar (`progress_dialog.lua` using KOReader's `ProgressWidget`, with automatic `InfoMessage` fallback) for both **Sync now** (including Gesture Manager sync) and **Check for plugin update**, showing clean minimal phase labels and counts without noisy per-file names.
+- `setup-kindle-email` skill and `to_epub.py send-kindle` (plus `--send-kindle` on `convert` and `prepare`) for stock Kindles without KOReader, using Amazon's Send-to-Kindle email.
+- RSS 2.0, RSS 1.0 and Atom support in `to_epub.py`: a `fetch-rss` subcommand, `--rss` on `convert` and `prepare`, and `kind: "rss"` manifest items, with `--limit`, `--since-hours`, full-article fetching for excerpt-only feeds, and deduplication through `sent.json`.
+- Shared guide for connecting newsletters, X bookmarks and RSS feeds and scheduling a daily edition in Grok Bot, Claude Code, Codex, Langdock or GitHub Actions.
 
 ### Changed
 
