@@ -1,5 +1,5 @@
 --[[--
-SHA-256 for change detection. Uses LuaJIT's bit library when present and a
+SHA-256 and Git blob SHA-1 for change detection. Uses LuaJIT's bit library when present and a
 portable arithmetic fallback otherwise so the same code runs under Lua 5.1.
 ]]
 
@@ -212,6 +212,49 @@ function Hash.sha256(msg)
     local tail = msg:sub(full_blocks * 64 + 1) .. build_padding(len)
     compress_blocks(st, tail, #tail / 64)
     return format_state(st)
+end
+
+local function lrotate(x, n)
+    return u32(u32(lshift(x, n)) + rshift(x, 32 - n))
+end
+
+function Hash.sha1(msg)
+    msg = msg or ""
+    local data = msg .. build_padding(#msg)
+    local h0, h1, h2, h3, h4 = 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0
+    local w = {}
+    for base = 1, #data, 64 do
+        for i = 0, 15 do
+            local b1, b2, b3, b4 = data:byte(base + i * 4, base + i * 4 + 3)
+            w[i] = b1 * 16777216 + b2 * 65536 + b3 * 256 + b4
+        end
+        for i = 16, 79 do
+            w[i] = lrotate(u32(bxor(bxor(w[i - 3], w[i - 8]), bxor(w[i - 14], w[i - 16]))), 1)
+        end
+        local a, b, c, d, e = h0, h1, h2, h3, h4
+        for i = 0, 79 do
+            local f, k
+            if i < 20 then
+                f, k = bxor(d, band(b, bxor(c, d))), 0x5a827999
+            elseif i < 40 then
+                f, k = bxor(bxor(b, c), d), 0x6ed9eba1
+            elseif i < 60 then
+                f, k = bxor(band(b, c), band(d, bxor(b, c))), 0x8f1bbcdc
+            else
+                f, k = bxor(bxor(b, c), d), 0xca62c1d6
+            end
+            local temp = u32(lrotate(a, 5) + u32(f) + e + k + w[i])
+            e, d, c, b, a = d, c, lrotate(b, 30), a, temp
+        end
+        h0, h1, h2, h3, h4 = u32(h0 + a), u32(h1 + b), u32(h2 + c), u32(h3 + d), u32(h4 + e)
+    end
+    return string.format("%08x%08x%08x%08x%08x", h0, h1, h2, h3, h4)
+end
+
+--- The blob SHA Git and the GitHub API report for a file with this content.
+function Hash.git_blob_sha(content)
+    content = content or ""
+    return Hash.sha1("blob " .. #content .. "\0" .. content)
 end
 
 local FILE_CHUNK_SIZE = 65536
