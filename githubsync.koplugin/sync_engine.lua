@@ -369,7 +369,9 @@ function SyncEngine:delete_managed_book(rel)
     return self:remove_local_book(rel)
 end
 
-function SyncEngine:sync(_opts)
+--- opts.on_progress (optional) receives { stage, current, total, file } tables.
+function SyncEngine:sync(opts)
+    local report = Compat.progress_reporter(opts and opts.on_progress)
     local result = {
         downloaded = 0,
         archived = 0,
@@ -398,6 +400,7 @@ function SyncEngine:sync(_opts)
     end
 
     -- 1. List remote EPUBs. Any failure aborts deletes.
+    report({ stage = "listing" })
     local remote_files, list_err = api:list_epubs()
     if not remote_files then
         list_err = SyncEngine.format_repo_error(cfg, list_err)
@@ -414,6 +417,7 @@ function SyncEngine:sync(_opts)
     end
 
     -- 2. Download new or changed EPUBs.
+    local to_download = {}
     for i = 1, #remote_files do
         local remote = remote_files[i]
         local dest = self:local_epub_path(remote.rel)
@@ -425,24 +429,30 @@ function SyncEngine:sync(_opts)
             if unchanged then
                 result.skipped = result.skipped + 1
             else
-                local ok, derr = api:download_file(remote.path, dest)
-                if not ok then
-                    result.errors[#result.errors + 1] = remote.rel .. ": " .. tostring(derr)
-                    logger.warn("GitHub Sync: download failed", remote.rel, derr)
-                else
-                    state.files[remote.rel] = {
-                        sha = remote.sha,
-                        size = remote.size,
-                        downloaded_at = now(),
-                    }
-                    result.downloaded = result.downloaded + 1
-                end
+                to_download[#to_download + 1] = { remote = remote, dest = dest }
             end
+        end
+    end
+    for i = 1, #to_download do
+        local remote = to_download[i].remote
+        report({ stage = "downloading", current = i, total = #to_download, file = remote.rel })
+        local ok, derr = api:download_file(remote.path, to_download[i].dest)
+        if not ok then
+            result.errors[#result.errors + 1] = remote.rel .. ": " .. tostring(derr)
+            logger.warn("GitHub Sync: download failed", remote.rel, derr)
+        else
+            state.files[remote.rel] = {
+                sha = remote.sha,
+                size = remote.size,
+                downloaded_at = now(),
+            }
+            result.downloaded = result.downloaded + 1
         end
     end
 
     -- 3. Back up highlights/metadata for books still on the device.
     if cfg.sync_highlights then
+        report({ stage = "highlights" })
         local uploaded, herrs = self:backup_highlights(false)
         result.highlights_backed_up = uploaded
         for i = 1, #herrs do
@@ -466,6 +476,7 @@ function SyncEngine:sync(_opts)
         table.sort(to_archive, function(a, b) return a.rel < b.rel end)
         for i = 1, #to_archive do
             local item = to_archive[i]
+            report({ stage = "archiving", current = i, total = #to_archive, file = item.rel })
             local ok, aerr = self:archive_finished_book(item.rel, item.remote)
             if not ok then
                 result.errors[#result.errors + 1] = "archive " .. item.rel .. ": " .. tostring(aerr)
@@ -490,6 +501,7 @@ function SyncEngine:sync(_opts)
         table.sort(to_delete)
         for i = 1, #to_delete do
             local rel = to_delete[i]
+            report({ stage = "deleting", current = i, total = #to_delete, file = rel })
             local ok, derr = self:delete_managed_book(rel)
             if not ok then
                 result.errors[#result.errors + 1] = "delete " .. rel .. ": " .. tostring(derr)
@@ -503,6 +515,7 @@ function SyncEngine:sync(_opts)
 
     -- 6. Reading stats.
     if cfg.sync_stats then
+        report({ stage = "stats" })
         local uploaded, serr = self:backup_stats()
         if uploaded then
             result.stats_backed_up = true

@@ -32,6 +32,8 @@ local GitHubSync = WidgetContainer:extend{
     is_doc_only = false,
 }
 
+local MAX_ERRORS_SHOWN = 6
+
 local function safe_call(fn, ...)
     local ok, a, b, c = pcall(fn, ...)
     if not ok then
@@ -48,7 +50,8 @@ function GitHubSync:init()
     self.ui.menu:registerToMainMenu(self)
     self.syncing = false
     self.updating = false
-    self.update_applied_sha = nil
+    self.update_applied = nil
+    self._progress_widget = nil
     self._auth_session = nil
     self._auth_cancelled = false
     self._auth_poll_cb = nil
@@ -167,6 +170,140 @@ function GitHubSync:showInfo(text)
     UIManager:show(InfoMessage:new{ text = text })
 end
 
+--- Paint now: synchronous network calls would otherwise block the UI loop.
+function GitHubSync:forceRePaint()
+    pcall(UIManager.forceRePaint, UIManager)
+end
+
+function GitHubSync:closeProgress()
+    if self._progress_widget then
+        pcall(UIManager.close, UIManager, self._progress_widget)
+        self._progress_widget = nil
+    end
+end
+
+function GitHubSync:showProgress(text)
+    self:closeProgress()
+    self._progress_widget = InfoMessage:new{ text = text }
+    UIManager:show(self._progress_widget)
+    self:forceRePaint()
+end
+
+--- Run fn(on_progress) and always close the progress widget, even if fn throws.
+-- on_progress is nil unless visible is set. Returns the same values as pcall.
+function GitHubSync:runWithProgress(visible, formatter, fn)
+    local on_progress
+    if visible then
+        on_progress = function(info)
+            local text = formatter(info)
+            if text then
+                self:showProgress(text)
+            end
+        end
+    end
+    local ok, a, b = pcall(fn, on_progress)
+    self:closeProgress()
+    return ok, a, b
+end
+
+--- Show a final result. Taps made while the UI was blocked must not dismiss it.
+function GitHubSync:showResult(text)
+    UIManager:show(InfoMessage:new{ text = text, flush_events_on_show = true })
+    self:forceRePaint()
+end
+
+function GitHubSync.formatSyncProgress(info)
+    local detail
+    if info.stage == "listing" then
+        detail = _("Listing remote EPUBs…")
+    elseif info.stage == "downloading" then
+        detail = T(_("Downloading %1 / %2:\n%3"), info.current, info.total, info.file)
+    elseif info.stage == "highlights" then
+        detail = _("Backing up highlights…")
+    elseif info.stage == "archiving" then
+        detail = T(_("Archiving finished book %1 / %2:\n%3"), info.current, info.total, info.file)
+    elseif info.stage == "deleting" then
+        detail = T(_("Removing local book %1 / %2:\n%3"), info.current, info.total, info.file)
+    elseif info.stage == "stats" then
+        detail = _("Backing up reading stats…")
+    else
+        return nil
+    end
+    return _("Syncing with GitHub…") .. "\n" .. detail
+end
+
+function GitHubSync.formatUpdateProgress(info)
+    if info.stage == "checking" then
+        local text = _("Checking for GitHub Sync updates…")
+        if info.current_version then
+            text = text .. "\n" .. T(_("Installed version: %1"), "v" .. info.current_version)
+        end
+        return text
+    end
+    local detail
+    if info.stage == "downloading" then
+        detail = T(_("Downloading %1 / %2:\n%3"), info.current, info.total, info.file)
+    elseif info.stage == "applying" then
+        detail = _("Applying update…")
+    else
+        return nil
+    end
+    local lines = { _("Updating GitHub Sync…") }
+    if info.from_version and info.from_version ~= info.to_version then
+        lines[#lines + 1] = info.from_version .. " → " .. info.to_version
+    else
+        lines[#lines + 1] = info.to_version
+    end
+    lines[#lines + 1] = detail
+    return table.concat(lines, "\n")
+end
+
+function GitHubSync.formatSyncResult(result, download_dir)
+    local errors = result.errors or {}
+    local lines = {
+        #errors > 0 and _("GitHub Sync finished with errors.") or _("GitHub Sync finished."),
+        "",
+        T(_("Downloaded: %1"), result.downloaded or 0),
+    }
+    if (result.skipped or 0) > 0 then
+        lines[#lines + 1] = T(_("Unchanged: %1"), result.skipped)
+    end
+    lines[#lines + 1] = T(_("Archived: %1"), result.archived or 0)
+    lines[#lines + 1] = T(_("Deleted: %1"), result.deleted or 0)
+    lines[#lines + 1] = T(_("Highlights backed up: %1"), result.highlights_backed_up or 0)
+    lines[#lines + 1] = T(_("Reading stats backed up: %1"), result.stats_backed_up and _("yes") or _("no"))
+    lines[#lines + 1] = T(_("Download folder: %1"), download_dir or "")
+    if #errors > 0 then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = T(_("Errors (%1):"), #errors)
+        for i = 1, math.min(#errors, MAX_ERRORS_SHOWN) do
+            lines[#lines + 1] = (tostring(errors[i]):gsub("%s*\n%s*", " "))
+        end
+        if #errors > MAX_ERRORS_SHOWN then
+            lines[#lines + 1] = T(_("…and %1 more"), #errors - MAX_ERRORS_SHOWN)
+        end
+    end
+    return table.concat(lines, "\n")
+end
+
+--- Reload the File Browser listing if it is open, so synced books show up.
+function GitHubSync:refreshFileBrowser()
+    local FileManager = Compat.try_require("apps/filemanager/filemanager")
+    local instance = type(FileManager) == "table" and FileManager.instance
+    if not instance then
+        return
+    end
+    local ok, err = true, nil
+    if instance.onRefresh then
+        ok, err = pcall(instance.onRefresh, instance)
+    elseif instance.file_chooser and instance.file_chooser.refreshPath then
+        ok, err = pcall(instance.file_chooser.refreshPath, instance.file_chooser)
+    end
+    if not ok then
+        logger.warn("GitHub Sync: could not refresh the File Browser:", err)
+    end
+end
+
 function GitHubSync:runSync(opts)
     opts = opts or {}
     if self.syncing then
@@ -202,35 +339,36 @@ function GitHubSync:runSync(opts)
     end
 
     self.syncing = true
-    if opts.manual then
-        self:showToast(_("Syncing with GitHub…"))
+    local ok, result, sync_err = self:runWithProgress(opts.manual, self.formatSyncProgress, function(on_progress)
+        return engine:sync({ manual = opts.manual, reason = opts.reason, on_progress = on_progress })
+    end)
+    self.syncing = false
+    if not ok then
+        result, sync_err = nil, result
     end
 
-    local result, sync_err = engine:sync(opts)
-    self.syncing = false
-
-    if not result then
-        local message = tostring(sync_err or "unknown error")
+    -- Aborted runs (listing failure, bad download folder) carry no per-file errors.
+    if not result or (not result.ok and #result.errors == 0) then
+        local message = tostring(sync_err or (result and result.last_error) or "unknown error")
         logger.err("GitHub Sync failed:", message)
         if opts.manual then
-            self:showInfo(T(_("GitHub Sync failed:\n%1"), message))
-        end
-        return
-    end
-
-    if not result.ok then
-        local message = result.last_error or sync_err or "sync finished with errors"
-        logger.warn("GitHub Sync finished with errors:", message)
-        if opts.manual then
-            self:showInfo(T(_("GitHub Sync finished with errors:\n%1\n\n%2"), result.summary or "", message))
+            self:showResult(T(_("GitHub Sync failed:\n%1"), message))
         end
         return result
     end
 
-    logger.info("GitHub Sync:", result.summary)
-    if opts.manual then
-        self:showToast(result.summary)
+    if opts.manual or result.downloaded + result.archived + result.deleted > 0 then
+        self:refreshFileBrowser()
     end
+    if opts.manual then
+        self:showResult(self.formatSyncResult(result, engine.config.download_dir))
+    end
+    if not result.ok then
+        logger.warn("GitHub Sync finished with errors:", result.last_error)
+        return result
+    end
+
+    logger.info("GitHub Sync:", result.summary)
     if engine.config.auto_update then
         safe_call(self.checkForPluginUpdate, self, { manual = false })
     end
@@ -249,11 +387,14 @@ function GitHubSync:makeUpdater()
     }
 end
 
-function GitHubSync:promptRestart(sha)
-    local short_sha = sha and sha:sub(1, 7) or ""
+function GitHubSync:promptRestart(update)
+    local to = update.version or (update.sha and update.sha:sub(1, 7))
+    local from = update.from_version
     local text
-    if short_sha ~= "" then
-        text = T(_("GitHub Sync was updated to %1.\n\nRestart KOReader now to apply the update?"), short_sha)
+    if from and to and from ~= to then
+        text = T(_("GitHub Sync updated: %1 → %2.\n\nRestart KOReader now to apply the update?"), from, to)
+    elseif to then
+        text = T(_("GitHub Sync was updated to %1.\n\nRestart KOReader now to apply the update?"), to)
     else
         text = _("GitHub Sync was updated.\n\nRestart KOReader now to apply the update?")
     end
@@ -277,9 +418,9 @@ function GitHubSync:checkForPluginUpdate(opts)
         end
         return
     end
-    if self.update_applied_sha then
+    if self.update_applied then
         if opts.manual then
-            self:promptRestart(self.update_applied_sha)
+            self:promptRestart(self.update_applied)
         end
         return
     end
@@ -299,23 +440,26 @@ function GitHubSync:checkForPluginUpdate(opts)
     end
 
     self.updating = true
-    if opts.manual then
-        self:showToast(_("Checking for GitHub Sync updates…"))
-    end
     local min_interval = opts.manual and 0 or (updater.config.min_sync_interval_sec or 1800)
-    local res = updater:check_and_update({
-        force = opts.manual and true or false,
-        min_interval = min_interval,
-    })
+    local ok, res = self:runWithProgress(opts.manual, self.formatUpdateProgress, function(on_progress)
+        return updater:check_and_update({
+            force = opts.manual and true or false, -- pragma: allowlist secret
+            min_interval = min_interval,
+            on_progress = on_progress,
+        })
+    end)
     self.updating = false
+    if not ok then
+        res = { ok = false, updated = false, error = res } -- pragma: allowlist secret
+    end
 
     if not res then
         return
     end
     if res.updated then
-        self.update_applied_sha = res.sha
+        self.update_applied = res
         logger.info("GitHub Sync: updated plugin to", res.sha)
-        self:promptRestart(res.sha)
+        self:promptRestart(res)
         return res
     end
     if res.skipped then
@@ -1094,7 +1238,13 @@ function GitHubSync:addToMainMenu(menu_items)
                 },
             },
             {
-                text = _("Check for plugin update"),
+                text_func = function()
+                    local version = Updater.read_installed_version(self:pluginDir())
+                    if version then
+                        return T(_("Check for plugin update (%1)"), "v" .. version)
+                    end
+                    return _("Check for plugin update")
+                end,
                 callback = function()
                     self:onCheckForUpdate()
                 end,
