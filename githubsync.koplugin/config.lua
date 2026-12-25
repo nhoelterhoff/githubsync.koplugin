@@ -26,12 +26,15 @@ Config.DEFAULTS = {
     highlights_path = "highlights",
     metadata_path = "metadata",
     stats_path = "stats",
+    notes_path = "notes",
     download_dir = nil,
     mirror_delete = true,
     archive_on_read = true,
     archive_path = "archive",
     archive_percent_threshold = 0.95,
     sync_highlights = true,
+    sync_notes = true,
+    auto_sync_notes = true,
     sync_stats = true,
     auto_sync = true,
     min_sync_interval_sec = 1800,
@@ -145,6 +148,10 @@ function Config.normalize(raw, opts)
     cfg.metadata_path = as_string(raw.metadata_path, cfg.metadata_path):gsub("^/+", ""):gsub("/+$", "")
     cfg.stats_path = as_string(raw.stats_path, cfg.stats_path):gsub("^/+", ""):gsub("/+$", "")
     cfg.archive_path = as_string(raw.archive_path, cfg.archive_path):gsub("^/+", ""):gsub("/+$", "")
+    cfg.notes_path = as_string(raw.notes_path, cfg.notes_path):gsub("^/+", ""):gsub("/+$", "")
+    if cfg.notes_path == "" then
+        cfg.notes_path = Config.DEFAULTS.notes_path
+    end
     cfg.mirror_delete = as_bool(raw.mirror_delete, cfg.mirror_delete)
     cfg.archive_on_read = as_bool(raw.archive_on_read, cfg.archive_on_read)
     cfg.archive_percent_threshold = as_number(raw.archive_percent_threshold, cfg.archive_percent_threshold)
@@ -157,6 +164,8 @@ function Config.normalize(raw, opts)
         cfg.archive_percent_threshold = 1
     end
     cfg.sync_highlights = as_bool(raw.sync_highlights, cfg.sync_highlights)
+    cfg.sync_notes = as_bool(raw.sync_notes, cfg.sync_notes)
+    cfg.auto_sync_notes = as_bool(raw.auto_sync_notes, cfg.auto_sync_notes)
     cfg.sync_stats = as_bool(raw.sync_stats, cfg.sync_stats)
     cfg.auto_sync = as_bool(raw.auto_sync, cfg.auto_sync)
     cfg.min_sync_interval_sec = as_number(raw.min_sync_interval_sec, cfg.min_sync_interval_sec)
@@ -203,6 +212,8 @@ function Config.apply_overrides(cfg, overrides)
         "mirror_delete",
         "archive_on_read",
         "sync_highlights",
+        "sync_notes",
+        "auto_sync_notes",
         "sync_stats",
         "download_dir",
         "min_sync_interval_sec",

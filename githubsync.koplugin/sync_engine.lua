@@ -1,5 +1,5 @@
 --[[--
-Mirror EPUBs from GitHub and back up highlights, metadata, and reading stats.
+Mirror EPUBs from GitHub and back up highlights, notes, metadata, and reading stats.
 
 Safety rules:
   * Unchanged EPUBs (same Git blob SHA) are never re-downloaded.
@@ -18,6 +18,7 @@ local Config = require("config")
 local Fs = require("fsutil")
 local Hash = require("hash")
 local Highlights = require("highlights")
+local NotesExport = require("notes_export")
 local GitHubAPI = require("github_api")
 
 local SyncEngine = {}
@@ -38,6 +39,12 @@ function SyncEngine:new(opts)
         state_path = opts.state_path,
         settings_dir = opts.settings_dir,
         extra_docs = opts.extra_docs or {},
+        -- Books to export notes for even when they are outside download_dir.
+        notes_docs = opts.notes_docs or {},
+        -- doc path -> current metadata of open books, newer than their sidecars.
+        live_meta = opts.live_meta or {},
+        -- doc path -> true for books whose notes could not be pushed.
+        unsynced_notes = {},
         json = Compat.json(),
         state = nil,
     }
@@ -52,6 +59,7 @@ function SyncEngine:load_state()
         files = {},
         metadata = {},
         stats = {},
+        notes = {},
         last_sync = nil,
         last_result = nil,
         last_error = nil,
@@ -67,6 +75,7 @@ function SyncEngine:load_state()
                 state.files = decoded.files or {}
                 state.metadata = decoded.metadata or {}
                 state.stats = decoded.stats or {}
+                state.notes = type(decoded.notes) == "table" and decoded.notes or {}
                 state.last_sync = decoded.last_sync
                 state.last_result = decoded.last_result
                 state.last_error = decoded.last_error
@@ -94,11 +103,12 @@ end
 function SyncEngine:summary_text(result)
     result = result or {}
     return string.format(
-        "Downloaded %d, archived %d, deleted %d, highlights backed up %d, stats backed up %s",
+        "Downloaded %d, archived %d, deleted %d, highlights backed up %d, note files pushed %d, stats backed up %s",
         result.downloaded or 0,
         result.archived or 0,
         result.deleted or 0,
         result.highlights_backed_up or 0,
+        result.notes_pushed or 0,
         result.stats_backed_up and "yes" or "no"
     )
 end
@@ -147,6 +157,30 @@ function SyncEngine.format_repo_error(cfg, err)
             .. "Contents: Read and write access to it.",
         repo_label
     )
+end
+
+--- Explain a rejected write. Returns the message and whether access was denied.
+function SyncEngine.format_write_error(cfg, err, code)
+    local msg = tostring(err)
+    if (code ~= 403 and code ~= 404) or msg:lower():find("rate limit", 1, true) then
+        return msg, false -- pragma: allowlist secret
+    end
+    cfg = cfg or {}
+    local repo_label = tostring(cfg.owner) .. "/" .. tostring(cfg.repo)
+    if cfg._auth_mode == "device_flow" then
+        return string.format(
+            "GitHub Sync may not write to %s (HTTP %d). "
+                .. "Set Contents: Read and write in the GitHub App's permissions, "
+                .. "accept the change for the installation, "
+                .. "then sign in again via Tools -> GitHub Sync -> Settings -> Account & repository.",
+            repo_label, code
+        ), true
+    end
+    return string.format(
+        "The access token may not write to %s (HTTP %d). "
+            .. "Edit the Personal Access Token and set Contents: Read and write.",
+        repo_label, code
+    ), true
 end
 
 function SyncEngine:ensure_api()
@@ -233,6 +267,112 @@ function SyncEngine:backup_highlights(force)
     return uploaded, errors
 end
 
+--- Blob SHAs this device last saw in the notes folder, by remote path.
+function SyncEngine:known_notes()
+    local cfg = self.config
+    local state = self:load_state()
+    local target = table.concat({ cfg.owner, cfg.repo, cfg.branch }, "/")
+    if state.notes.target ~= target or type(state.notes.files) ~= "table" then
+        state.notes = { target = target, files = {} }
+    end
+    return state.notes.files
+end
+
+--- Render the notes of each book. Books without highlights or notes are left out.
+function SyncEngine:collect_notes(docs)
+    local items, errors, seen, live = {}, {}, {}, {}
+    self.unsynced_notes = {}
+    for path, meta in pairs(self.live_meta) do
+        live[Fs.realpath(path)] = meta
+    end
+    for i = 1, #docs do
+        local real = Fs.realpath(docs[i])
+        if not seen[real] then
+            seen[real] = true
+            local item, err = NotesExport.build(docs[i], self.config, live[real])
+            if item then
+                items[#items + 1] = item
+            elseif err then
+                self.unsynced_notes[docs[i]] = true
+                errors[#errors + 1] = "notes " .. Fs.basename(docs[i]) .. ": " .. err
+            end
+        end
+    end
+    return items, errors
+end
+
+--- Keep the items whose content differs from what this device last pushed.
+function SyncEngine:changed_notes(items)
+    local known = self:known_notes()
+    local changed = {}
+    for i = 1, #items do
+        if known[items[i].path] ~= items[i].sha then
+            changed[#changed + 1] = items[i]
+        end
+    end
+    return changed
+end
+
+--- Upload the items whose blob SHA differs from GitHub's.
+-- remote_blobs maps every repository path to its blob SHA. Without it, each file
+-- this device has not pushed yet is looked up on its own.
+-- Returns the upload count, the errors, and whether write access was denied.
+function SyncEngine:push_notes(items, remote_blobs)
+    local api = self:ensure_api()
+    local known = self:known_notes()
+    local pushed, errors = 0, {}
+    if not remote_blobs then
+        items = self:changed_notes(items)
+    end
+    for i = 1, #items do
+        local item = items[i]
+        local remote_sha, ok, err, code
+        if remote_blobs then
+            remote_sha = remote_blobs[item.path] or false -- pragma: allowlist secret
+        else
+            local meta
+            meta, err, code = api:get_file_meta(item.path)
+            remote_sha = meta and meta.sha or false -- pragma: allowlist secret
+        end
+        if not err and remote_sha ~= item.sha then
+            ok, err, code = api:put_file(item.path, item.content,
+                "Update notes: " .. Fs.basename(item.doc_path), remote_sha)
+            if ok then
+                pushed = pushed + 1
+            end
+        end
+        if err then
+            local message, denied = SyncEngine.format_write_error(self.config, err, code)
+            errors[#errors + 1] = denied and message
+                or "notes " .. Fs.basename(item.doc_path) .. ": " .. message
+            self.unsynced_notes[item.doc_path] = true
+            if denied or not code then
+                -- No access or no connection: the remaining files would fail too.
+                for j = i + 1, #items do
+                    self.unsynced_notes[items[j].doc_path] = true
+                end
+                return pushed, errors, denied
+            end
+        else
+            known[item.path] = item.sha
+        end
+    end
+    return pushed, errors, false -- pragma: allowlist secret
+end
+
+function SyncEngine:sync_notes(remote_blobs)
+    local docs = self:collect_docs()
+    for i = 1, #self.notes_docs do
+        docs[#docs + 1] = self.notes_docs[i]
+    end
+    local items, errors = self:collect_notes(docs)
+    local pushed, push_errors, denied = self:push_notes(items, remote_blobs)
+    for i = 1, #push_errors do
+        errors[#errors + 1] = push_errors[i]
+    end
+    return pushed, errors, denied
+end
+
 function SyncEngine:backup_stats()
     if not self.settings_dir then
         return false, "settings directory is unknown"
@@ -317,6 +457,10 @@ function SyncEngine:archive_finished_book(rel, remote)
         return nil, "local EPUB is missing"
     end
 
+    if self.unsynced_notes[epub_path] then
+        return nil, "notes are not on GitHub yet"
+    end
+
     -- a. Highlights/metadata must be on GitHub before anything is moved.
     local backed, berr = self:backup_book(epub_path, true)
     if not backed then
@@ -363,6 +507,10 @@ function SyncEngine:delete_managed_book(rel)
         return nil, "refusing to delete file outside download_dir"
     end
 
+    if self.unsynced_notes[epub_path] then
+        return nil, "notes are not on GitHub yet"
+    end
+
     -- Always back up highlights/metadata before removing a local book.
     local backed, berr = self:backup_book(epub_path, true)
     if not backed then
@@ -381,6 +529,8 @@ function SyncEngine:sync(opts)
         deleted = 0,
         skipped = 0,
         highlights_backed_up = 0,
+        notes_pushed = 0,
+        notes_synced = false, -- pragma: allowlist secret
         stats_backed_up = false,
         errors = {},
         ok = false,
@@ -404,9 +554,9 @@ function SyncEngine:sync(opts)
 
     -- 1. List remote EPUBs. Any failure aborts deletes.
     report({ stage = "listing" })
-    local remote_files, list_err = api:list_epubs()
+    local remote_files, listed = api:list_epubs()
     if not remote_files then
-        list_err = SyncEngine.format_repo_error(cfg, list_err)
+        local list_err = SyncEngine.format_repo_error(cfg, listed)
         result.last_error = list_err
         state.last_error = list_err
         state.last_result = "Sync failed: " .. tostring(list_err)
@@ -453,7 +603,17 @@ function SyncEngine:sync(opts)
         end
     end
 
-    -- 3. Back up highlights/metadata for books still on the device.
+    -- 3. Push notes, then back up highlights/metadata, for books still on the device.
+    if cfg.sync_notes then
+        report({ stage = "notes" })
+        local pushed, nerrs = self:sync_notes(listed)
+        result.notes_pushed = pushed
+        result.notes_synced = #nerrs == 0
+        for i = 1, #nerrs do
+            result.errors[#result.errors + 1] = nerrs[i]
+            logger.warn("GitHub Sync: notes not pushed:", nerrs[i])
+        end
+    end
     if cfg.sync_highlights then
         report({ stage = "highlights" })
         local uploaded, herrs = self:backup_highlights(false)

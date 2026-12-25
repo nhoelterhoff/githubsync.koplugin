@@ -24,6 +24,7 @@ local Base64 = require("base64")
 local Hash = require("hash")
 local Parser = require("lua_parser")
 local Highlights = require("highlights")
+local NotesExport = require("notes_export")
 local Fs = require("fsutil")
 local GitHubAPI = require("github_api")
 local ProgressDialog = require("progress_dialog")
@@ -124,6 +125,13 @@ return {
     good = assert_eq(name .. " token", cfg.token, "settings-token") and good
     good = assert_eq(name .. " branch default", cfg.branch, "main") and good
     good = assert_eq(name .. " epubs_path", cfg.epubs_path, "books") and good
+    good = assert_eq(name .. " notes_path default", cfg.notes_path, "notes") and good
+    good = assert_eq(name .. " notes default on", cfg.sync_notes and cfg.auto_sync_notes, true) and good
+    local custom = Config.normalize({ notes_path = "/a/b/", sync_notes = false }) -- pragma: allowlist secret
+    good = assert_eq(name .. " notes_path trimmed", custom.notes_path, "a/b") and good
+    good = assert_eq(name .. " empty notes_path", Config.normalize({ notes_path = "/" }).notes_path, "notes") and good
+    good = assert_eq(name .. " notes override",
+        Config.apply_overrides(custom, { sync_notes = true }).sync_notes, true) and good
     good = assert_eq(name .. " highlights default", cfg.highlights_path, "highlights") and good
     good = assert_eq(name .. " auto_sync", cfg.auto_sync, false) and good
     good = assert_eq(name .. " interval", cfg.min_sync_interval_sec, 60) and good
@@ -1714,7 +1722,7 @@ local function test_sync_progress_events()
     end
     engine:sync({ on_progress = record })
     good = assert_eq(name .. " first run", describe_events(events),
-        "listing; downloading 1/3 a.epub; downloading 2/3 b.epub; downloading 3/3 c.epub; highlights; stats") and good
+        "listing; downloading 1/3 a.epub; downloading 2/3 b.epub; downloading 3/3 c.epub; notes; highlights; stats") and good
     good = assert_eq(name .. " listing precedes requests", requests_at[1], 0) and good
     good = assert_true(name .. " each download is announced first", requests_at[2] < requests_at[3]) and good
 
@@ -1727,7 +1735,7 @@ local function test_sync_progress_events()
     events = {}
     local result = engine:sync({ on_progress = record })
     good = assert_eq(name .. " mixed run", describe_events(events),
-        "listing; downloading 1/2 d.epub; downloading 2/2 e.epub; highlights; "
+        "listing; downloading 1/2 d.epub; downloading 2/2 e.epub; notes; highlights; "
         .. "archiving 1/1 a.epub; deleting 1/1 b.epub; stats") and good
     good = assert_eq(name .. " skipped", result.skipped, 2) and good
     good = assert_eq(name .. " downloaded", result.downloaded, 1) and good
@@ -1739,6 +1747,267 @@ local function test_sync_progress_events()
     good = assert_true(name .. " throwing callback is harmless", thrown.ok, thrown.last_error) and good
     good = assert_eq(name .. " throwing callback still downloads", thrown.downloaded, 1) and good
     good = assert_true(name .. " callback optional", engine:sync({}).ok and engine:sync().ok) and good
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+-- ---------------------------------------------------------------------------
+-- Highlights & notes export (notes/)
+-- ---------------------------------------------------------------------------
+
+local function test_git_blob_sha()
+    local name = "sha1 and git blob sha"
+    local good = true
+    good = assert_eq(name .. " abc", Hash.sha1("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d") and good
+    good = assert_eq(name .. " two blocks", Hash.sha1("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "84983e441c3bd26ebaae4aa1f95129e5e54670f1") and good
+    -- Expected values come from `git hash-object`.
+    good = assert_eq(name .. " empty blob", Hash.git_blob_sha(""), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391") and good
+    good = assert_eq(name .. " 100 KB blob", Hash.git_blob_sha(string.rep("x", 100000)),
+        "56e0448612acbb706b96b7e8e46a210f15386a38") and good
+    if good then ok(name) end
+end
+
+local function test_notes_rendering()
+    local name = "notes Markdown rendering"
+    local good = true
+
+    local meta = {
+        doc_props = { title = "The\nDaily Edition", authors = "Ann\nBob" },
+        percent_finished = 0.4,
+        annotations = {
+            { drawer = "lighten", chapter = "Two", pageno = 9, datetime = "2026-12-25 09:00:00",
+                text = "first line\r\n\r\nsecond line  ", note = "my\nnote" },
+            { drawer = "lighten", chapter = "One", pageno = 2, datetime = "2026-12-25 10:00:00", text = "b first" },
+            { drawer = "lighten", chapter = "One", pageno = 2, datetime = "2026-12-25 08:00:00", text = "a second" },
+            { chapter = "One", pageno = 1, datetime = "2026-12-25 07:00:00", text = "in One" },
+            { chapter = "One", pageno = 3, datetime = "2026-12-25 07:30:00", text = "in One", note = "note only" },
+        },
+    }
+    local expected = table.concat({
+        "# The Daily Edition",
+        "",
+        "- **Author:** Ann, Bob",
+        "- **File:** Daily.epub",
+        "",
+        "## One · Page 2 · 2026-12-25 10:00:00",
+        "",
+        "> b first",
+        "",
+        "## One · Page 2 · 2026-12-25 08:00:00",
+        "",
+        "> a second",
+        "",
+        "## One · Page 3 · 2026-12-25 07:30:00",
+        "",
+        "**Note:** note only",
+        "",
+        "## Two · Page 9 · 2026-12-25 09:00:00",
+        "",
+        "> first line",
+        ">",
+        "> second line",
+        "",
+        "**Note:** my\nnote",
+        "",
+    }, "\n")
+    good = assert_eq(name .. " exact output", NotesExport.render(meta, "/books/Daily.epub"), expected) and good
+
+    -- Reading on or restyling a highlight must not change the file.
+    meta.percent_finished = 0.9
+    meta.annotations[1].color = "red"
+    meta.annotations[1].datetime_updated = "2027-01-01 00:00:00"
+    good = assert_eq(name .. " ignores progress and style", NotesExport.render(meta, "/books/Daily.epub"), expected) and good
+
+    good = assert_eq(name .. " no metadata", NotesExport.render({}, "/a.epub"), nil) and good
+    good = assert_eq(name .. " only a page bookmark",
+        NotesExport.render({ annotations = { { pageno = 1, text = "in One" } } }, "/a.epub"), nil) and good
+    good = assert_eq(name .. " deleted highlights stay deleted", NotesExport.render({
+        annotations = {},
+        highlight = { [3] = { { text = "old" } } },
+    }, "/a.epub"), nil) and good
+    if good then ok(name) end
+end
+
+local function test_notes_legacy_format()
+    local name = "notes from legacy highlight and bookmarks tables"
+    local good = true
+    local legacy = assert(Parser.parse_file(TESTS_DIR .. "/fixtures/metadata_legacy.lua"))
+    local entries = NotesExport.entries(legacy)
+    good = assert_eq(name .. " highlight, note, and bookmark note", #entries, 1) and good
+    good = assert_eq(name .. " quote", entries[1].quote, "I sighed. What is it, mon ami?") and good
+    good = assert_eq(name .. " note", entries[1].note, "A useful clue") and good
+    good = assert_eq(name .. " page", entries[1].page, 264) and good
+    good = assert_eq(name .. " chapter", entries[1].chapter, "XIII: Poirot Explains") and good
+
+    entries = NotesExport.entries({ highlight = {
+        [30] = { { text = "later", datetime = "2024-01-01 00:00:00", drawer = "lighten" } },
+        [4] = { { text = "early", datetime = "2024-01-02 00:00:00", drawer = "lighten" } },
+    } })
+    good = assert_eq(name .. " highlight only count", #entries, 2) and good
+    good = assert_eq(name .. " highlight only order", entries[1].quote .. entries[1].page, "early4") and good
+
+    -- Generated bookmark text is not a note, whatever the UI language.
+    entries = NotesExport.entries({ bookmarks = {
+        { highlighted = true, page = 5, notes = "Zitat", text = "Seite 5 Zitat @ 2024-01-01 00:00:00",
+            datetime = "2024-01-01 00:00:00" },
+        { highlighted = true, page = 2, notes = "quoted", text = "typed", datetime = "2024-01-02 00:00:00" },
+    } })
+    good = assert_eq(name .. " bookmarks only count", #entries, 2) and good
+    good = assert_eq(name .. " typed note kept", entries[1].note, "typed") and good
+    good = assert_eq(name .. " generated text dropped", entries[2].note, nil) and good
+    if good then ok(name) end
+end
+
+local function test_notes_remote_path()
+    local name = "notes remote path"
+    local good = true
+    local tmp = tempdir()
+    write(Fs.join(tmp, "same.epub"), "x")
+    local function path(doc) return NotesExport.remote_path(doc, tmp, "notes") end
+    good = assert_eq(name .. " readable stem", path(tmp .. "/2026-12-25 — The Daily Edition.epub"),
+        "notes/2026-12-25 — The Daily Edition.md") and good
+    good = assert_eq(name .. " hostile characters", path(tmp .. "/ ..What? A: \"B\".epub"), "notes/What A B.md") and good
+    good = assert_eq(name .. " subfolder kept", path(tmp .. "/news/same.epub"), "notes/news/same.md") and good
+    good = assert_eq(name .. " outside", path("/elsewhere/paper.pdf"), "notes/paper.md") and good
+    good = assert_true(name .. " outside does not overwrite a synced book",
+        path("/elsewhere/same.epub"):match("^notes/same%-%x+%.md$")) and good
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+local function puts_under(mock, prefix, from)
+    local out = {}
+    for i = from or 1, #mock.requests do
+        local put = mock.requests[i].put
+        if put and put.path:sub(1, #prefix) == prefix then
+            out[#out + 1] = put
+        end
+    end
+    return out
+end
+
+local function test_notes_sync_create_update_skip()
+    local name = "sync pushes only changed note files"
+    local good = true
+    local tmp = tempdir()
+    local mock = MockGitHub:new()
+    mock:put_local("epubs/habits.epub", "EPUB")
+    mock:put_local("epubs/plain.epub", "EPUB2")
+    local engine, cfg, download_dir, settings_dir = make_engine(tmp, mock)
+    engine:sync()
+    good = assert_eq(name .. " no notes, no files", #puts_under(mock, "notes/"), 0) and good
+
+    attach_sidecar(download_dir, "habits.epub", "metadata_modern.lua")
+    local result = engine:sync()
+    good = assert_true(name .. " ok", result.ok, result.last_error) and good
+    good = assert_eq(name .. " created", result.notes_pushed, 1) and good
+    local puts = puts_under(mock, "notes/")
+    good = assert_eq(name .. " create path", puts[1] and puts[1].path, "notes/habits.md") and good
+    good = assert_eq(name .. " create without sha", puts[1] and puts[1].sha, nil) and good
+    good = assert_contains(name .. " content", mock:get("notes/habits.md"), "**Note:** Remember this on hard days.") and good
+
+    -- A fresh engine without saved state still skips by comparing blob SHAs.
+    Fs.remove(Fs.join(settings_dir, "githubsync_state.json"))
+    local before = #mock.requests
+    result = make_engine(tmp, mock):sync()
+    good = assert_eq(name .. " unchanged", result.notes_pushed, 0) and good
+    good = assert_eq(name .. " unchanged sends nothing", #puts_under(mock, "notes/", before + 1), 0) and good
+
+    local old_sha = mock.files["notes/habits.md"].sha
+    local sidecar = Highlights.find_sidecar(Fs.join(download_dir, "habits.epub"))
+    write(sidecar, (Fs.read(sidecar):gsub("Remember this on hard days%.", "Edited.")))
+    result = engine:sync()
+    puts = puts_under(mock, "notes/")
+    good = assert_eq(name .. " updated", result.notes_pushed, 1) and good
+    good = assert_eq(name .. " update passes the old sha", puts[2] and puts[2].sha, old_sha) and good
+    good = assert_contains(name .. " updated content", mock:get("notes/habits.md"), "**Note:** Edited.") and good
+
+    -- A file removed on GitHub comes back, although this device pushed it before.
+    mock.files["notes/habits.md"] = nil
+    good = assert_eq(name .. " restored", engine:sync().notes_pushed, 1) and good
+
+    cfg.notes_path = "kindle/notes"
+    good = assert_eq(name .. " custom folder", engine:sync().notes_pushed, 1) and good
+    good = assert_true(name .. " custom folder file", mock:get("kindle/notes/habits.md")) and good
+
+    cfg.sync_notes = false -- pragma: allowlist secret
+    mock.files["kindle/notes/habits.md"] = nil
+    good = assert_eq(name .. " disabled", engine:sync().notes_pushed, 0) and good
+    good = assert_eq(name .. " disabled pushes nothing", mock:get("kindle/notes/habits.md"), nil) and good
+
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+local function test_put_file_sha_handling()
+    local name = "put_file create, update, and stale sha"
+    local good = true
+    local tmp = tempdir()
+    local mock = MockGitHub:new()
+    local engine = make_engine(tmp, mock)
+    local api = engine.api
+    good = assert_true(name .. " create", api:put_file("notes/a.md", "one", "m", false)) and good -- pragma: allowlist secret
+    good = assert_eq(name .. " create needs one request", #mock.requests, 1) and good
+    -- The file appeared after the listing (422), then changed again (409).
+    good = assert_true(name .. " exists after all", api:put_file("notes/a.md", "two", "m", false)) and good -- pragma: allowlist secret
+    good = assert_true(name .. " stale sha", api:put_file("notes/a.md", "three", "m", ("0"):rep(40))) and good
+    good = assert_eq(name .. " content", mock:get("notes/a.md"), "three") and good
+    mock.deny_put = { 403, "Resource not accessible by integration" }
+    local res, err, code = api:put_file("notes/a.md", "four", "m", false) -- pragma: allowlist secret
+    good = assert_eq(name .. " denied", res, nil) and good
+    good = assert_eq(name .. " denied status", code, 403) and good
+    good = assert_contains(name .. " denied message", err, "Resource not accessible") and good
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+local function test_notes_permission_errors()
+    local name = "missing write access is explained and does not stop downloads"
+    local good = true
+    local tmp = tempdir()
+    local mock = MockGitHub:new()
+    mock:put_local("epubs/a.epub", "A")
+    mock:put_local("epubs/b.epub", "B")
+    local engine, cfg, download_dir = make_engine(tmp, mock,
+        { _auth_mode = "device_flow", sync_highlights = false, sync_stats = false }) -- pragma: allowlist secret
+    engine:sync()
+    attach_sidecar(download_dir, "a.epub", "metadata_complete.lua")
+    attach_sidecar(download_dir, "b.epub", "metadata_modern.lua")
+    mock:put_local("epubs/new.epub", "NEW")
+    cfg.archive_on_read = false -- pragma: allowlist secret
+
+    mock.deny_put = { 403, "Resource not accessible by integration" }
+    local result = engine:sync()
+    good = assert_eq(name .. " still downloads", result.downloaded, 1) and good
+    good = assert_eq(name .. " book on device", Fs.read(Fs.join(download_dir, "new.epub")), "NEW") and good
+    good = assert_eq(name .. " reported once", #result.errors, 1) and good
+    good = assert_contains(name .. " names the permission", result.errors[1], "Contents: Read and write") and good
+    good = assert_contains(name .. " asks to sign in again", result.errors[1], "sign in again") and good
+    good = assert_eq(name .. " not synced", result.notes_synced, false) and good -- pragma: allowlist secret
+
+    cfg._auth_mode = "pat"
+    mock.deny_put = { 404, "Not Found" }
+    result = engine:sync()
+    good = assert_contains(name .. " PAT hint", result.errors[1], "Personal Access Token") and good
+
+    mock.deny_put = { 403, "API rate limit exceeded for user" }
+    result = engine:sync()
+    good = assert_eq(name .. " rate limit is not a permission problem",
+        result.errors[1]:find("Read and write", 1, true), nil) and good
+
+    -- A finished book stays until its notes are on GitHub.
+    cfg.archive_on_read = true
+    mock.deny_put = nil
+    mock.fail_put_paths["notes/a.md"] = true
+    result = engine:sync()
+    good = assert_eq(name .. " not archived", result.archived, 0) and good
+    good = assert_true(name .. " kept locally", Fs.is_file(Fs.join(download_dir, "a.epub"))) and good
+    mock.fail_put_paths = {}
+    result = engine:sync()
+    good = assert_eq(name .. " archived after recovery", result.archived, 1) and good
+    good = assert_true(name .. " notes kept", mock:get("notes/a.md")) and good
 
     Fs.remove_tree(tmp)
     if good then ok(name) end
@@ -1905,7 +2174,7 @@ local function test_manual_sync_ui()
         good = assert_eq(name .. " one dialog at a time", ui.max_open, 1) and good
         good = assert_eq(name .. " only the result stays open", #ui.open, 1) and good
         good = assert_eq(name .. " result text", ui.open[1].text,
-            "GitHub Sync finished.\n\nDownloaded: 1\nArchived: 0\nDeleted: 0\nHighlights backed up: 0\n"
+            "GitHub Sync finished.\n\nDownloaded: 1\nArchived: 0\nDeleted: 0\nNote files pushed: 0\nHighlights backed up: 0\n"
             .. "Reading stats backed up: no\nDownload folder: " .. download_dir) and good
         good = assert_eq(name .. " refreshed", ui.refreshes, 1) and good
         good = assert_eq(name .. " no toast", #ui.toasts, 0) and good
@@ -1942,6 +2211,160 @@ local function test_manual_sync_ui()
         good = assert_eq(name .. " crash closes progress", #ui.open, 1) and good
         good = assert_contains(name .. " crash message", ui.open[1].text, "boom") and good
         good = assert_eq(name .. " crash resets syncing", plugin.syncing, false) and good -- pragma: allowlist secret
+    end)
+    good = assert_true(name .. " runs", success, tostring(err)) and good
+    Fs.remove_tree(tmp)
+    if good then ok(name) end
+end
+
+local function test_auto_sync_notes()
+    local name = "auto-sync notes on save"
+    local good = true
+    local tmp = tempdir()
+    local mock = MockGitHub:new()
+    mock:put_local("epubs/open.epub", "EPUB")
+    local engine, cfg, download_dir, settings_dir = make_engine(tmp, mock,
+        { auto_update = false, auto_sync = false, sync_highlights = false, sync_stats = false }) -- pragma: allowlist secret
+    engine:sync()
+    local success, err = with_plugin(function(plugin, ui)
+        local UIManager = package.loaded["ui/uimanager"]
+        local NetworkMgr = package.loaded["ui/network/manager"]
+        local tasks, online, top = {}, true, nil
+        function UIManager.scheduleIn(_, delay, cb) tasks[#tasks + 1] = { delay = delay, cb = cb } end
+        function UIManager.unschedule(_, cb)
+            for i = #tasks, 1, -1 do
+                if tasks[i].cb == cb then table.remove(tasks, i) end
+            end
+        end
+        function UIManager.getTopmostVisibleWidget() return top end
+        function NetworkMgr.isConnected() return online end
+        function NetworkMgr.isOnline() return online end
+        package.loaded["datastorage"].getSettingsDir = function() return settings_dir end
+        local function run_tasks()
+            local due = tasks
+            tasks = {}
+            for i = 1, #due do due[i].cb() end
+        end
+
+        local GitHubAPIClass = package.loaded["github_api"]
+        local orig_new = GitHubAPIClass.new
+        GitHubAPIClass.new = function(class, c, _, auth)
+            return orig_new(class, c, function(opts) return mock:request(opts) end, auth)
+        end
+
+        local annotations = {}
+        local reader = {
+            document = { file = Fs.join(download_dir, "open.epub") },
+            annotation = { annotations = annotations },
+            doc_settings = { data = { doc_props = { title = "Open Book" }, annotations = {} } },
+            bookmark = {
+                setBookmarkNote = function(_, index, _, note, callback)
+                    annotations[index].note = note
+                    callback()
+                end,
+            },
+        }
+        top = reader
+        plugin.ui = reader
+        plugin.state_path = Fs.join(settings_dir, "githubsync_state.json")
+        plugin.loadConfig = function() return cfg end
+        plugin:onReaderReady()
+
+        local function highlight(text, page)
+            annotations[#annotations + 1] = { drawer = "lighten", pageno = page, text = text,
+                datetime = "2026-12-25 12:00:0" .. page }
+            good = assert_eq(name .. " event is not consumed", plugin:onAnnotationsModified(), nil) and good
+        end
+
+        -- A burst of edits becomes one upload of the unsaved, live annotations.
+        local before = #mock.requests
+        highlight("one", 1)
+        highlight("two", 2)
+        good = assert_eq(name .. " debounced", #tasks, 1) and good
+        good = assert_eq(name .. " waits", tasks[1].delay >= 3, true) and good
+        good = assert_eq(name .. " nothing sent yet", #mock.requests, before) and good
+        run_tasks()
+        good = assert_eq(name .. " one upload", #puts_under(mock, "notes/", before + 1), 1) and good
+        good = assert_eq(name .. " only this book is touched", #mock.requests - before, 2) and good
+        good = assert_contains(name .. " live content", mock:get("notes/open.md"), "> two") and good
+
+        -- Editing the text of a note sends no KOReader event.
+        local called = false -- pragma: allowlist secret
+        reader.bookmark:setBookmarkNote(1, nil, "thought", function() called = true end)
+        good = assert_true(name .. " original callback runs", called) and good
+        run_tasks()
+        good = assert_contains(name .. " edited note", mock:get("notes/open.md"), "**Note:** thought") and good
+
+        -- Unchanged notes (closing the book, restyling) cost no request at all.
+        before = #mock.requests
+        plugin:onAnnotationsModified()
+        run_tasks()
+        good = assert_eq(name .. " unchanged sends no request", #mock.requests, before) and good
+
+        -- An open dialog, such as the note editor, postpones the upload.
+        top = { name = "InputDialog" }
+        highlight("three", 3)
+        run_tasks()
+        good = assert_eq(name .. " postponed under a dialog", #mock.requests, before) and good
+        good = assert_eq(name .. " rescheduled", #tasks, 1) and good
+        top = reader
+        run_tasks()
+        good = assert_contains(name .. " pushed after the dialog", mock:get("notes/open.md"), "> three") and good
+
+        -- Offline: silent, no retry loop, and pushed on reconnect.
+        online = false -- pragma: allowlist secret
+        before = #mock.requests
+        highlight("four", 4)
+        run_tasks()
+        good = assert_eq(name .. " offline sends nothing", #mock.requests, before) and good
+        good = assert_eq(name .. " offline does not loop", #tasks, 0) and good
+        online = true
+        plugin:onNetworkConnected()
+        run_tasks()
+        good = assert_contains(name .. " pushed on reconnect", mock:get("notes/open.md"), "> four") and good
+        good = assert_eq(name .. " never shows anything", #ui.shown + #ui.toasts, 0) and good
+
+        -- Offline, then Sync now.
+        online = false -- pragma: allowlist secret
+        highlight("five", 5)
+        run_tasks()
+        online = true
+        plugin:onSyncNow()
+        good = assert_contains(name .. " Sync now catches up", mock:get("notes/open.md"), "> five") and good
+        good = assert_contains(name .. " Sync now reports it", ui.shown[#ui.shown], "Note files pushed: 1") and good
+
+        -- No write access: explained once, then quiet until a sync succeeds.
+        ui.shown = {}
+        mock.deny_put = { 403, "Resource not accessible by integration" }
+        highlight("six", 6)
+        run_tasks()
+        highlight("seven", 7)
+        run_tasks()
+        good = assert_eq(name .. " denied shown once", #ui.shown, 1) and good
+        good = assert_contains(name .. " denied text", ui.shown[1], "Contents: Read and write") and good
+        mock.deny_put = nil
+        plugin:onSyncNow()
+        highlight("eight", 8)
+        run_tasks()
+        good = assert_contains(name .. " works again", mock:get("notes/open.md"), "> eight") and good
+
+        -- Closed before the delay passed: the saved sidecar is used.
+        highlight("nine", 9)
+        local sdr = Highlights.sidecar_file_for(reader.document.file)
+        write(sdr, 'return { doc_props = { title = "Open Book" }, annotations = { '
+            .. '{ drawer = "lighten", pageno = 9, text = "from sidecar" } } }')
+        plugin:onCloseDocument()
+        reader.document = nil
+        run_tasks()
+        good = assert_contains(name .. " pushed after closing", mock:get("notes/open.md"), "> from sidecar") and good
+
+        -- Switched off.
+        reader.document = { file = Fs.join(download_dir, "open.epub") }
+        cfg.auto_sync_notes = false -- pragma: allowlist secret
+        highlight("ten", 1)
+        good = assert_eq(name .. " disabled", #tasks, 0) and good
+
+        GitHubAPIClass.new = orig_new
     end)
     good = assert_true(name .. " runs", success, tostring(err)) and good
     Fs.remove_tree(tmp)
@@ -2369,6 +2792,12 @@ local function test_tools_menu_pinning_and_slim_menu()
         local settings_items = cfg_menu[3].sub_item_table
         good = assert_eq(name .. " settings item 1 Account & repository", settings_items[1].text, "Account & repository") and good
         good = assert_eq(name .. " account submenu count", #settings_items[1].sub_item_table, 3) and good
+        local by_text = {}
+        for i = 1, #settings_items do
+            by_text[settings_items[i].text] = settings_items[i]
+        end
+        good = assert_eq(name .. " notes toggle on", by_text["Sync highlights & notes"].checked_func(), true) and good
+        good = assert_eq(name .. " auto notes toggle on", by_text["Auto-sync notes on save"].checked_func(), true) and good
         local diag = settings_items[#settings_items]
         good = assert_eq(name .. " diagnostics submenu", diag.text, "Diagnostics") and good
         good = assert_eq(name .. " diagnostics count", #diag.sub_item_table, 3) and good
@@ -2415,6 +2844,14 @@ test_repo_listing_and_selection()
 test_default_http_request_luasec_and_redirects()
 test_repo_404_error_formatting()
 test_sync_progress_events()
+test_git_blob_sha()
+test_notes_rendering()
+test_notes_legacy_format()
+test_notes_remote_path()
+test_notes_sync_create_update_skip()
+test_put_file_sha_handling()
+test_notes_permission_errors()
+test_auto_sync_notes()
 test_updater_progress_events()
 test_manual_sync_ui()
 test_sync_result_formatting()

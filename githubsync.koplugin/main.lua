@@ -36,6 +36,17 @@ local GitHubSync = WidgetContainer:extend{
 local MAX_ERRORS_SHOWN = 6
 local MENU_KEY = "githubsync"
 
+-- Edits come in bursts, and uploads block the UI: wait until the reader pauses.
+local NOTES_PUSH_DELAY = 5
+local NOTES_PUSH_TIMEOUT = 10
+local NOTES_PUSH_MAXTIME = 20
+
+-- Shared by the File Browser and Reader instances of the plugin, so notes taken
+-- offline can still be pushed after the book is closed.
+local pending_notes = {}
+-- Set after GitHub refused a write, until a sync succeeds.
+local notes_write_denied = false -- pragma: allowlist secret
+
 local function pin_in_order_table(mod_name, key)
     local ok, order = pcall(require, mod_name)
     if not ok or type(order) ~= "table" or type(order.tools) ~= "table" then
@@ -124,6 +135,8 @@ function GitHubSync:getOverrides()
         mirror_delete = self.settings:readSetting("mirror_delete"),
         archive_on_read = self.settings:readSetting("archive_on_read"),
         sync_highlights = self.settings:readSetting("sync_highlights"),
+        sync_notes = self.settings:readSetting("sync_notes"),
+        auto_sync_notes = self.settings:readSetting("auto_sync_notes"),
         sync_stats = self.settings:readSetting("sync_stats"),
         download_dir = self.settings:readSetting("download_dir"),
     }
@@ -158,6 +171,24 @@ function GitHubSync:currentDocPath()
     return nil
 end
 
+--- Metadata of the open book. Its sidecar is only written now and then.
+function GitHubSync:currentDocMeta()
+    local annotation = self.ui and self.ui.annotation
+    local doc_settings = self.ui and self.ui.doc_settings
+    if not annotation or type(annotation.annotations) ~= "table" or not doc_settings then
+        return nil
+    end
+    if annotation.updatePageNumbers then
+        pcall(annotation.updatePageNumbers, annotation)
+    end
+    local meta = {}
+    for k, v in pairs(doc_settings.data or {}) do
+        meta[k] = v
+    end
+    meta.annotations = annotation.annotations
+    return meta
+end
+
 function GitHubSync:makeEngine()
     local cfg, err = self:loadConfig()
     if not cfg then
@@ -169,15 +200,24 @@ function GitHubSync:makeEngine()
     end
     local extra = {}
     local current = self:currentDocPath()
+    local live_meta = {}
     if current then
         extra[1] = current
+        live_meta[current] = self:currentDocMeta()
     end
+    local notes_docs = {}
+    for path in pairs(pending_notes) do
+        notes_docs[#notes_docs + 1] = path
+    end
+    table.sort(notes_docs)
     return SyncEngine:new{
         config = cfg,
         auth = auth,
         state_path = self.state_path,
         settings_dir = DataStorage:getSettingsDir(),
         extra_docs = extra,
+        notes_docs = notes_docs,
+        live_meta = live_meta,
     }
 end
 
@@ -186,6 +226,14 @@ function GitHubSync:isOnlineSilent()
         return NetworkMgr:isOnline()
     end)
     return ok and online and true or false
+end
+
+--- Like isOnlineSilent, but skips the blocking DNS lookup while Wi-Fi is off.
+function GitHubSync:isConnectedSilent()
+    local ok, connected = pcall(function()
+        return NetworkMgr:isConnected()
+    end)
+    return ok and connected and self:isOnlineSilent() or false -- pragma: allowlist secret
 end
 
 function GitHubSync:intervalElapsed()
@@ -275,6 +323,8 @@ function GitHubSync.formatSyncProgress(info)
     elseif info.stage == "downloading" then
         local fraction = 0.20 + 0.45 * (current / total)
         return fraction, T(_("Syncing… (%1/%2)"), current, total)
+    elseif info.stage == "notes" then
+        return 0.68, _("Syncing notes…")
     elseif info.stage == "highlights" then
         return 0.72, _("Backing up highlights…")
     elseif info.stage == "archiving" then
@@ -340,6 +390,7 @@ function GitHubSync.formatSyncResult(result, download_dir)
     end
     lines[#lines + 1] = T(_("Archived: %1"), result.archived or 0)
     lines[#lines + 1] = T(_("Deleted: %1"), result.deleted or 0)
+    lines[#lines + 1] = T(_("Note files pushed: %1"), result.notes_pushed or 0)
     lines[#lines + 1] = T(_("Highlights backed up: %1"), result.highlights_backed_up or 0)
     lines[#lines + 1] = T(_("Reading stats backed up: %1"), result.stats_backed_up and _("yes") or _("no"))
     lines[#lines + 1] = T(_("Download folder: %1"), download_dir or "")
@@ -425,6 +476,11 @@ function GitHubSync:runSync(opts)
     self.syncing = false
     if not ok then
         result, sync_err = nil, result
+    end
+
+    if result and result.notes_synced then
+        pending_notes = {}
+        notes_write_denied = false -- pragma: allowlist secret
     end
 
     -- Aborted runs (listing failure, bad download folder) carry no per-file errors.
@@ -628,9 +684,138 @@ function GitHubSync:maybeAutoSync(reason)
     end
 end
 
+--- Push the notes of one book soon. Restarts the wait if a push is already due.
+function GitHubSync:queueNotesPush(doc_path)
+    if not doc_path then
+        return
+    end
+    local cfg = self:loadConfig()
+    if not cfg or not cfg.sync_notes or not cfg.auto_sync_notes then
+        return
+    end
+    pending_notes[doc_path] = true
+    self:scheduleNotesPush()
+end
+
+function GitHubSync:scheduleNotesPush()
+    if not self._notes_push_cb then
+        self._notes_push_cb = function()
+            local ok, err = pcall(self.pushPendingNotes, self)
+            if not ok then
+                logger.err("GitHub Sync: pushing notes crashed:", err)
+            end
+        end
+    end
+    UIManager:unschedule(self._notes_push_cb)
+    UIManager:scheduleIn(NOTES_PUSH_DELAY, self._notes_push_cb)
+end
+
+--- True while a dialog, menu, or keyboard covers the open book.
+function GitHubSync:isReaderBusy()
+    if not self:currentDocPath() or not UIManager.getTopmostVisibleWidget then
+        return false -- pragma: allowlist secret
+    end
+    local top = UIManager:getTopmostVisibleWidget()
+    return top ~= nil and top ~= self.ui and top ~= self.ui.dialog
+end
+
+--- Upload pending notes without any UI, unless GitHub refuses write access.
+-- Anything that cannot be pushed now stays pending for the next edit,
+-- connection, or sync.
+function GitHubSync:pushPendingNotes()
+    if next(pending_notes) == nil or notes_write_denied then
+        return
+    end
+    if self.syncing or self:isReaderBusy() then
+        self:scheduleNotesPush()
+        return
+    end
+    local engine, err = self:makeEngine()
+    if not engine then
+        logger.warn("GitHub Sync: config error", err)
+        return
+    end
+    local cfg = engine.config
+    if not cfg.sync_notes or not cfg.auto_sync_notes or not Config.is_configured(cfg) then
+        return
+    end
+
+    local items, errors = engine:collect_notes(engine.notes_docs)
+    items = engine:changed_notes(items)
+    if #items > 0 then
+        if not self:isConnectedSilent() then
+            logger.dbg("GitHub Sync: offline, notes stay pending")
+            return
+        end
+        local api = engine:ensure_api()
+        api.timeout, api.maxtime = NOTES_PUSH_TIMEOUT, NOTES_PUSH_MAXTIME
+        self.syncing = true
+        local ok, pushed, push_errors, denied = pcall(engine.push_notes, engine, items)
+        self.syncing = false -- pragma: allowlist secret
+        if not ok then
+            error(pushed, 0)
+        end
+        engine:save_state()
+        logger.info("GitHub Sync: note files pushed:", pushed)
+        for i = 1, #push_errors do
+            errors[#errors + 1] = push_errors[i]
+        end
+        if denied then
+            notes_write_denied = true
+            self:showInfo(push_errors[#push_errors])
+        end
+    end
+    for i = 1, #errors do
+        logger.warn("GitHub Sync: notes not pushed:", errors[i])
+    end
+    for path in pairs(pending_notes) do
+        if not engine.unsynced_notes[path] then
+            pending_notes[path] = nil
+        end
+    end
+end
+
+--- Sent by KOReader when a highlight or note is added or removed, or when a
+-- highlight is restyled or resized.
+function GitHubSync:onAnnotationsModified()
+    self:queueNotesPush(self:currentDocPath())
+end
+
+local unpack = unpack or table.unpack -- luacheck: ignore 143
+
+-- KOReader sends no event when the text of an existing note or highlight is
+-- edited. Both methods take a callback as last argument that runs after saving.
+local function after_saving(module, method, on_saved)
+    local original = type(module) == "table" and module[method]
+    if type(original) ~= "function" then
+        return
+    end
+    module[method] = function(this, ...)
+        local count = select("#", ...)
+        local args = { ... }
+        local callback = args[count]
+        if type(callback) == "function" then
+            args[count] = function(...)
+                on_saved()
+                return callback(...)
+            end
+        end
+        return original(this, unpack(args, 1, count))
+    end
+end
+
+function GitHubSync:onReaderReady()
+    local function on_saved()
+        safe_call(self.onAnnotationsModified, self)
+    end
+    after_saving(self.ui.bookmark, "setBookmarkNote", on_saved)
+    after_saving(self.ui.bookmark, "setHighlightedText", on_saved)
+end
+
 function GitHubSync:onNetworkConnected()
     UIManager:scheduleIn(2, function()
         safe_call(self.maybeAutoSync, self, "network")
+        safe_call(self.pushPendingNotes, self)
     end)
 end
 
@@ -641,6 +826,8 @@ function GitHubSync:onResume()
 end
 
 function GitHubSync:onCloseDocument()
+    -- Catches changes made without an event. Costs no request if there are none.
+    self:queueNotesPush(self:currentDocPath())
     UIManager:scheduleIn(1, function()
         safe_call(self.maybeAutoSync, self, "close")
     end)
@@ -1288,6 +1475,30 @@ function GitHubSync:buildSettingsMenuItems()
             end,
             callback = function(touchmenu_instance)
                 self:toggleOverride("sync_highlights", touchmenu_instance)
+            end,
+        },
+        {
+            text = _("Sync highlights & notes"),
+            checked_func = function()
+                local cfg = self:loadConfig()
+                return cfg and cfg.sync_notes
+            end,
+            callback = function(touchmenu_instance)
+                self:toggleOverride("sync_notes", touchmenu_instance)
+            end,
+        },
+        {
+            text = _("Auto-sync notes on save"),
+            enabled_func = function()
+                local cfg = self:loadConfig()
+                return cfg and cfg.sync_notes
+            end,
+            checked_func = function()
+                local cfg = self:loadConfig()
+                return cfg and cfg.auto_sync_notes
+            end,
+            callback = function(touchmenu_instance)
+                self:toggleOverride("auto_sync_notes", touchmenu_instance)
             end,
         },
         {

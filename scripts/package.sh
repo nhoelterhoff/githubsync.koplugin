@@ -29,6 +29,7 @@ for file in \
     auth.lua \
     github_api.lua \
     highlights.lua \
+    notes_export.lua \
     sync_engine.lua \
     updater.lua \
     progress_dialog.lua \
