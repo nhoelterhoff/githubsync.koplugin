@@ -1,31 +1,39 @@
 #!/usr/bin/env python3
 """
-to_epub.py — Convert web articles, HTML, Markdown, or text into clean e-ink EPUB 3 files.
+to_epub.py — Convert web articles, HTML, Markdown, or text into clean e-ink EPUB 3 files
+and optionally deliver them to a Kindle via Send-to-Kindle email (SMTP).
 
 Subcommands:
-  convert  Directly convert one or more URLs or local files (.html/.htm/.md/.txt/.epub)
-           into clean EPUB 3 files in --out.
-  state    Inspect state JSON (default: ./sent.json) and print known IDs/URLs.
-  prepare  Deduplicate a manifest of candidate items (url, content, epub), fetch/extract
-           articles, convert to clean e-ink EPUB 3 files, or pass through existing EPUBs.
-  record   Atomically append newly delivered items to the state JSON file (idempotent).
+  convert      Directly convert one or more URLs or local files (.html/.htm/.md/.txt/.epub)
+               into clean EPUB 3 files in --out (optionally emailing via --send-kindle).
+  state        Inspect state JSON (default: ./sent.json) and print known IDs/URLs.
+  prepare      Deduplicate a manifest of candidate items (url, content, epub), fetch/extract
+               articles, convert to clean e-ink EPUB 3 files, or pass through existing EPUBs.
+  record       Atomically append newly delivered items to the state JSON file (idempotent).
+  fetch-rss    Turn RSS/Atom feed entries into a manifest JSON file for convert/prepare.
+  send-kindle  Email one or more .epub files to a Send-to-Kindle address via SMTP.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import io
 import json
 import os
 import re
 import shutil
+import smtplib
+import ssl
 import sys
 import tempfile
 import textwrap
 import uuid
 import zipfile
-from datetime import datetime, timezone, tzinfo
+from datetime import datetime, timedelta, timezone, tzinfo
+from email.message import EmailMessage
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -60,6 +68,18 @@ except ImportError:
 DEFAULT_STATE_FILE = Path("sent.json")
 DEFAULT_OUT_DIR = Path("out")
 DEFAULT_PREPARED_FILE = DEFAULT_OUT_DIR / "prepared.json"
+
+DEFAULT_RSS_LIMIT = 10
+RSS_FULL_TEXT_MIN_WORDS = 250  # shorter feed bodies are treated as excerpts
+RSS_FALLBACK_MIN_WORDS = 25  # shorter excerpts (e.g. "Comments") are not worth a story
+
+KINDLE_MAX_EMAIL_BYTES = 50 * 1024 * 1024  # Amazon Send-to-Kindle 50 MB per-email limit
+KINDLE_MAX_ATTACHMENTS = 25  # Amazon Send-to-Kindle 25 attachments per-email limit
+DEFAULT_SMTP_PORT_STARTTLS = 587
+DEFAULT_SMTP_PORT_SSL = 465
+DEFAULT_SMTP_TIMEOUT = 30
+_EMAIL_RE = re.compile(r"^[^@\s\r\n]+@[^@\s\r\n]+\.[^@\s\r\n]+$")
+_LEGACY_KINDLE_EXTENSIONS = {".mobi", ".azw", ".azw3"}
 
 TRACKING_QUERY_KEYS = {
     "fbclid",
@@ -463,6 +483,7 @@ class SentIndex:
         self.email_message_ids: set[str] = set()
         self.email_title_pairs: set[tuple[str, str]] = set()
         self.urls: set[str] = set()
+        self.feed_entry_ids: set[str] = set()
         for item in items:
             self.add(item)
 
@@ -482,6 +503,9 @@ class SentIndex:
                 self.email_title_pairs.add((eid, title))
         if url:
             self.urls.add(url)
+        fid = str(item.get("feed_entry_id") or "").strip()
+        if fid:
+            self.feed_entry_ids.add(fid)
 
     def duplicate_reason(self, item: dict[str, Any], kind: str | None = None) -> str | None:
         bid = str(item.get("bookmark_id") or "").strip()
@@ -496,6 +520,9 @@ class SentIndex:
             return f"attachment_id:{aid}"
         if url and url in self.urls:
             return f"url:{url}"
+        fid = str(item.get("feed_entry_id") or "").strip()
+        if fid and fid in self.feed_entry_ids:
+            return f"feed_entry_id:{fid}"
 
         if kind == "epub" or aid:
             # Multi-attachment emails share an email_message_id across distinct attachments.
@@ -1028,6 +1055,250 @@ def fetch_url_article(
 
     article = extract_article_from_html(raw_text, final_url)
     return article, None
+
+
+# ---------------------------------------------------------------------------
+# RSS / Atom feeds
+# ---------------------------------------------------------------------------
+
+_ATOM = "{http://www.w3.org/2005/Atom}"
+_DC = "{http://purl.org/dc/elements/1.1/}"
+_CONTENT_ENCODED = "{http://purl.org/rss/1.0/modules/content/}encoded"
+_XML_BASE = "{http://www.w3.org/XML/1998/namespace}base"
+_RSS_NAMESPACES = ("", "{http://purl.org/rss/1.0/}")
+
+
+def _strip_markup(markup: str) -> str:
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", markup))).strip()
+
+
+def _plain_title(raw: str) -> str:
+    text = re.sub(r"</?(?:a|b|i|em|strong|code|span|sup|sub)\b[^>]*>", "", html.unescape(raw), flags=re.I)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _node_text(node: ET.Element | None) -> str:
+    return "".join(node.itertext()).strip() if node is not None else ""
+
+
+def _parse_feed_date(raw: str) -> datetime | None:
+    raw = raw.strip()
+    if not raw:
+        return None
+    # Python < 3.11 rejects a trailing "Z" and unusual fraction lengths.
+    iso = re.sub(r"\.\d+", "", re.sub(r"[Zz]$", "+00:00", raw))
+    try:
+        parsed = datetime.fromisoformat(iso)
+    except ValueError:
+        try:
+            parsed = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError):
+            return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _atom_body(node: ET.Element | None) -> str:
+    if node is None or node.get("src"):
+        return ""
+    kind = (node.get("type") or "text").lower()
+    if kind == "xhtml":
+        for child in node.iter():
+            if isinstance(child.tag, str):
+                child.tag = child.tag.rsplit("}", 1)[-1]
+        return "".join(ET.tostring(child, encoding="unicode") for child in node).strip()
+    text = _node_text(node)
+    return text if kind in {"html", "text/html"} else html.escape(text, quote=False)  # pragma: allowlist secret
+
+
+def _atom_link(node: ET.Element) -> str:
+    links = [
+        link for link in node.findall(f"{_ATOM}link")
+        if link.get("href") and (link.get("rel") or "alternate") == "alternate"
+    ]
+    links.sort(key=lambda link: "html" not in (link.get("type") or "html"))
+    return links[0].get("href", "").strip() if links else ""
+
+
+def parse_feed(raw: bytes, feed_url: str) -> tuple[str, list[dict[str, Any]]]:
+    """Parse RSS 2.0 / RSS 1.0 / Atom bytes into (feed_title, entries), newest first."""
+    raw = raw.lstrip()
+    if b"<!ENTITY" in raw:
+        raise ValueError("Feed declares XML entities, which are not supported")
+    try:
+        root = ET.fromstring(raw)
+    except (ET.ParseError, LookupError, ValueError) as exc:
+        raise ValueError(f"Malformed feed XML: {exc}") from exc
+
+    entries: list[dict[str, Any]] = []
+    if root.tag == f"{_ATOM}feed":
+        feed_title = _plain_title(_node_text(root.find(f"{_ATOM}title")))
+        feed_base = urljoin(feed_url, root.get(_XML_BASE, ""))
+        for node in root.findall(f"{_ATOM}entry"):
+            base = urljoin(feed_base, node.get(_XML_BASE, ""))
+            link = _atom_link(node)
+            entries.append({
+                "title": _plain_title(_node_text(node.find(f"{_ATOM}title"))),
+                "url": urljoin(base, link) if link else "",
+                "guid": _node_text(node.find(f"{_ATOM}id")),
+                "author": _node_text(node.find(f"{_ATOM}author/{_ATOM}name"))
+                or _node_text(root.find(f"{_ATOM}author/{_ATOM}name")),
+                "published": _parse_feed_date(
+                    _node_text(node.find(f"{_ATOM}published")) or _node_text(node.find(f"{_ATOM}updated"))
+                ),
+                "bodies": [_atom_body(node.find(f"{_ATOM}{tag}")) for tag in ("content", "summary")],
+            })
+    elif root.tag == "rss" or root.tag.endswith("}RDF"):
+        def child(node: ET.Element | None, tag: str) -> str:
+            if node is None:
+                return ""
+            return next((t for ns in _RSS_NAMESPACES if (t := _node_text(node.find(ns + tag)))), "")
+
+        channel = next((c for ns in _RSS_NAMESPACES if (c := root.find(f"{ns}channel")) is not None), None)
+        feed_title = _plain_title(child(channel, "title"))
+        for node in root.iter():
+            if node.tag not in {f"{ns}item" for ns in _RSS_NAMESPACES}:
+                continue
+            guid = child(node, "guid")
+            link = child(node, "link")
+            guid_node = node.find("guid")
+            if not link and guid_node is not None and guid_node.get("isPermaLink", "true").lower() == "true":
+                link = guid if guid.lower().startswith(("http://", "https://")) else ""
+            entries.append({
+                "title": _plain_title(child(node, "title")),
+                "url": urljoin(feed_url, link) if link else "",
+                "guid": guid,
+                "author": _node_text(node.find(f"{_DC}creator")) or child(node, "author"),
+                "published": _parse_feed_date(child(node, "pubDate") or _node_text(node.find(f"{_DC}date"))),
+                "bodies": [_node_text(node.find(_CONTENT_ENCODED)), child(node, "description")],
+            })
+    else:
+        raise ValueError(f"Not an RSS or Atom feed (root element <{root.tag.rsplit('}', 1)[-1]}>)")
+
+    # Changelog-style feeds point every entry at one page, so that URL cannot identify an entry.
+    link_counts: dict[str, int] = {}
+    for entry in entries:
+        key = normalize_url(entry["url"])
+        link_counts[key] = link_counts.get(key, 0) + 1
+    for entry in entries:
+        if link_counts[normalize_url(entry["url"])] > 1:
+            entry["url"] = ""
+
+    oldest = datetime.min.replace(tzinfo=timezone.utc)
+    if all(entry["published"] for entry in entries):
+        entries.sort(key=lambda entry: entry["published"] or oldest, reverse=True)
+    return feed_title, entries
+
+
+def feed_entries_to_items(
+    feed_title: str,
+    entries: list[dict[str, Any]],
+    *,
+    feed_url: str,
+    limit: int = DEFAULT_RSS_LIMIT,
+    since_hours: float | None = None,
+    fetch_full: bool = True,
+    source: str = "",
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Convert parsed entries to manifest items.
+
+    The limit applies before deduplication; otherwise each daily run would work backwards
+    through the feed's archive once the newest entries had been delivered.
+    """
+    if since_hours is not None:
+        cutoff = (now or datetime.now(timezone.utc)) - timedelta(hours=since_hours)
+        # Undated entries are kept: the state file still prevents repeats.
+        entries = [e for e in entries if e["published"] is None or e["published"] >= cutoff]
+
+    items: list[dict[str, Any]] = []
+    for entry in entries[:limit]:
+        body = max(entry["bodies"], key=lambda b: len(_strip_markup(b).split()), default="")
+        plain = _strip_markup(body)
+        title = entry["title"] or textwrap.shorten(plain, 80, placeholder="…") or "Untitled"
+        published = entry["published"]
+        identity = entry["guid"] or entry["url"] or hashlib.sha256(
+            f"{title}\n{published}\n{plain}".encode("utf-8")
+        ).hexdigest()
+        item: dict[str, Any] = {
+            "title": title,
+            "url": entry["url"],
+            "source": source or feed_title or urlsplit(feed_url).netloc,
+            "author": entry["author"],
+            "date": published.strftime("%Y-%m-%d") if published else "",
+            "feed_entry_id": f"{feed_url}#{identity}",
+        }
+        if entry["url"] and fetch_full and len(plain.split()) < RSS_FULL_TEXT_MIN_WORDS:
+            item.update({"kind": "url", "fallback_body": body})
+        else:
+            item.update({"kind": "content", "format": "html", "body": body})
+        items.append(item)
+    return items
+
+
+def fetch_feed_bytes(feed: str, timeout: int = 25, max_bytes: int = 10 * 1024 * 1024) -> bytes:
+    """Read a feed from an http(s) URL or a local file."""
+    if not feed.lower().startswith(("http://", "https://")):
+        return Path(feed).read_bytes()
+    _ensure_dependencies(require_requests=True)
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/rss+xml,application/atom+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+    with requests.get(feed, headers=headers, timeout=timeout, stream=True) as resp:
+        if resp.status_code >= 400:
+            raise ValueError(f"HTTP {resp.status_code}")
+        raw = bytearray()
+        for chunk in resp.iter_content(chunk_size=65536):
+            raw.extend(chunk)
+            if len(raw) > max_bytes:
+                raise ValueError(f"Response exceeded {max_bytes} bytes")
+    return bytes(raw)
+
+
+def expand_feed_items(
+    candidates: list[Any],
+    args: argparse.Namespace,
+) -> tuple[list[Any], list[dict[str, Any]]]:
+    """Replace kind "rss" items with one item per feed entry. Returns (items, errors)."""
+    expanded: list[Any] = []
+    errors: list[dict[str, Any]] = []
+    for item in candidates:
+        if not isinstance(item, dict) or str(item.get("kind") or "").strip().lower() != "rss":
+            expanded.append(item)
+            continue
+        feed = str(item.get("url") or "").strip()
+        try:
+            if not feed:
+                raise ValueError("Missing required field 'url'")
+            limit = _positive_int(item.get("limit", args.limit))
+            since = item.get("since_hours", args.since_hours)
+            feed_title, entries = parse_feed(fetch_feed_bytes(feed, timeout=args.timeout), feed)
+            expanded.extend(feed_entries_to_items(
+                feed_title,
+                entries,
+                feed_url=feed,
+                limit=limit,
+                since_hours=None if since is None else _positive_float(since),
+                fetch_full=bool(item.get("fetch_full", not args.no_fetch_full)),
+                source=str(item.get("source") or "").strip(),
+            ))
+        except Exception as exc:
+            errors.append({"kind": "rss", "url": feed, "error": f"{exc.__class__.__name__}: {exc}"})
+    return expanded, errors
+
+
+def _positive_int(raw: Any) -> int:
+    value = int(raw)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
+def _positive_float(raw: Any) -> float:
+    value = float(raw)
+    if not 0 < value < 1_000_000:
+        raise argparse.ArgumentTypeError("must be greater than 0")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -2065,6 +2336,285 @@ def validate_existing_epub(path: Path) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# Send-to-Kindle email delivery (stdlib smtplib + EmailMessage)
+# ---------------------------------------------------------------------------
+
+
+def _is_valid_email(value: str) -> bool:
+    if not value or "\r" in value or "\n" in value or "\x00" in value:
+        return False  # pragma: allowlist secret
+    return bool(_EMAIL_RE.match(value.strip()))
+
+
+def _env_bool(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _clean_attachment_filename(path: Path) -> str:
+    name = path.name.replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+    return name or "document.epub"
+
+
+def _resolve_kindle_config(args: argparse.Namespace) -> dict[str, Any]:
+    kindle_email = (getattr(args, "kindle_email", "") or os.environ.get("KINDLE_EMAIL", "")).strip()
+    smtp_host = (getattr(args, "smtp_host", "") or os.environ.get("SMTP_HOST", "")).strip()
+    smtp_ssl = bool(getattr(args, "smtp_ssl", None)) or _env_bool("SMTP_SSL")
+
+    cli_port = getattr(args, "smtp_port", None)
+    if cli_port is not None:
+        smtp_port = int(cli_port)
+    elif os.environ.get("SMTP_PORT", "").strip():
+        raw_port = os.environ["SMTP_PORT"].strip()
+        try:
+            smtp_port = int(raw_port)
+        except ValueError as exc:
+            raise ValueError(f"Invalid SMTP_PORT value {raw_port!r}: must be an integer.") from exc
+    else:
+        smtp_port = DEFAULT_SMTP_PORT_SSL if smtp_ssl else DEFAULT_SMTP_PORT_STARTTLS
+
+    smtp_user = (getattr(args, "smtp_user", "") or os.environ.get("SMTP_USER", "")).strip()
+    cli_pass = getattr(args, "smtp_password", None)
+    smtp_password = cli_pass if (cli_pass is not None and cli_pass != "") else os.environ.get("SMTP_PASSWORD", "")
+    from_email = (getattr(args, "from_email", "") or os.environ.get("SMTP_FROM", "") or smtp_user).strip()
+    subject = (getattr(args, "subject", "") or "").strip()
+    body = getattr(args, "body", "") or ""
+    dry_run = bool(getattr(args, "dry_run", None))
+    smtp_timeout = int(getattr(args, "smtp_timeout", DEFAULT_SMTP_TIMEOUT) or DEFAULT_SMTP_TIMEOUT)
+
+    return {
+        "kindle_email": kindle_email,
+        "from_email": from_email,
+        "smtp_host": smtp_host,
+        "smtp_port": smtp_port,
+        "smtp_ssl": smtp_ssl,
+        "smtp_user": smtp_user,
+        "smtp_password": smtp_password,
+        "subject": subject,
+        "body": body,
+        "dry_run": dry_run,
+        "timeout": smtp_timeout,
+    }
+
+
+def validate_kindle_attachments(epub_paths: list[Path]) -> tuple[list[dict[str, Any]], int]:
+    """Validate attachments against Amazon Send-to-Kindle format, count, and size limits."""
+    if not epub_paths:
+        raise ValueError("At least one .epub file is required.")
+
+    if len(epub_paths) > KINDLE_MAX_ATTACHMENTS:
+        raise ValueError(
+            f"Too many attachments ({len(epub_paths)}): Amazon Send-to-Kindle allows at most "
+            f"{KINDLE_MAX_ATTACHMENTS} files per email. Split them across multiple emails."
+        )
+
+    attachments: list[dict[str, Any]] = []
+    total_bytes = 0
+
+    for path in epub_paths:
+        if not path.exists() or not path.is_file():
+            raise ValueError(f"Attachment not found: {path}")
+
+        ext = path.suffix.lower()
+        if ext in _LEGACY_KINDLE_EXTENSIONS:
+            raise ValueError(
+                f"Unsupported legacy Kindle format {path.name!r}: Amazon deprecated {ext} "
+                "for Send-to-Kindle email. Send an .epub file instead (Amazon converts EPUB natively)."
+            )
+        if ext != ".epub":
+            raise ValueError(
+                f"Unsupported attachment {path.name!r}: Send-to-Kindle requires .epub files."
+            )
+
+        err = validate_existing_epub(path)
+        if err:
+            raise ValueError(err)
+
+        size_bytes = path.stat().st_size
+        total_bytes += size_bytes
+        attachments.append({
+            "path": str(path),
+            "filename": _clean_attachment_filename(path),
+            "size_bytes": size_bytes,
+            "size_mb": round(size_bytes / (1024 * 1024), 3),
+            "mime_type": "application/epub+zip",
+        })
+
+    if total_bytes > KINDLE_MAX_EMAIL_BYTES:
+        mb = total_bytes / (1024 * 1024)
+        raise ValueError(
+            f"Total attachment size ({mb:.2f} MB) exceeds Amazon Send-to-Kindle's 50 MB per-email limit. "
+            "Send fewer files per email or reduce embedded image sizes."
+        )
+
+    return attachments, total_bytes
+
+
+def build_kindle_email_message(
+    kindle_email: str,
+    from_email: str,
+    epub_paths: list[Path],
+    *,
+    subject: str = "",
+    body: str = "",
+) -> EmailMessage:
+    """Build a MIME EmailMessage attaching one or more .epub files as application/epub+zip."""
+    resolved_subject = subject.strip()
+    if not resolved_subject:
+        if len(epub_paths) == 1:
+            resolved_subject = f"Kindle Delivery: {epub_paths[0].stem}"
+        else:
+            resolved_subject = f"Kindle Delivery ({len(epub_paths)} EPUBs)"
+
+    msg = EmailMessage()
+    msg["To"] = kindle_email
+    msg["From"] = from_email
+    msg["Subject"] = resolved_subject
+    msg.set_content(body or "Delivered via to_epub.py.")
+
+    for path in epub_paths:
+        msg.add_attachment(
+            path.read_bytes(),
+            maintype="application",
+            subtype="epub+zip",
+            filename=_clean_attachment_filename(path),
+        )
+    return msg
+
+
+def send_epubs_to_kindle(
+    epub_paths: list[Path],
+    *,
+    kindle_email: str,
+    from_email: str = "",
+    smtp_host: str = "",
+    smtp_port: int | None = None,
+    smtp_ssl: bool = False,  # pragma: allowlist secret
+    smtp_user: str = "",
+    smtp_password: str = "",
+    subject: str = "",
+    body: str = "",
+    dry_run: bool = False,  # pragma: allowlist secret
+    timeout: int = DEFAULT_SMTP_TIMEOUT,
+) -> dict[str, Any]:
+    """Validate and email one or more .epub files to a Send-to-Kindle address via SMTP."""
+    target = kindle_email.strip()
+    if not target:
+        raise ValueError(
+            "Missing Kindle email address. Pass --kindle-email <name>@kindle.com or set KINDLE_EMAIL."
+        )
+    if not _is_valid_email(target):
+        raise ValueError(f"Invalid Kindle email address: {target!r}")
+
+    warnings: list[str] = []
+    if not target.lower().endswith("@kindle.com"):
+        warnings.append(
+            f"Recipient {target!r} does not end with '@kindle.com'. Verify that this address "
+            "forwards to your Kindle or double-check your Send-to-Kindle email in Amazon settings."
+        )
+
+    resolved_from = (from_email or smtp_user).strip()
+    if resolved_from and not _is_valid_email(resolved_from):
+        raise ValueError(f"Invalid sender email address: {resolved_from!r}")
+
+    attachments, total_bytes = validate_kindle_attachments(epub_paths)
+
+    resolved_port = (
+        int(smtp_port)
+        if smtp_port is not None
+        else (DEFAULT_SMTP_PORT_SSL if smtp_ssl else DEFAULT_SMTP_PORT_STARTTLS)
+    )
+    resolved_subject = subject.strip() or (
+        f"Kindle Delivery: {epub_paths[0].stem}"
+        if len(epub_paths) == 1
+        else f"Kindle Delivery ({len(epub_paths)} EPUBs)"
+    )
+
+    result: dict[str, Any] = {
+        "status": "dry_run" if dry_run else "sent",
+        "dry_run": dry_run,
+        "to": target,
+        "from": resolved_from,
+        "subject": resolved_subject,
+        "smtp_host": smtp_host.strip(),
+        "smtp_port": resolved_port,
+        "smtp_ssl": bool(smtp_ssl),
+        "attachments": attachments,
+        "attachment_count": len(attachments),
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024 * 1024), 3),
+        "warnings": warnings,
+    }
+
+    if dry_run:
+        return result
+
+    host = smtp_host.strip()
+    if not host:
+        raise ValueError(
+            "Missing SMTP host. Pass --smtp-host or set SMTP_HOST (for example smtp.gmail.com)."
+        )
+    if not resolved_from:
+        raise ValueError(
+            "Missing sender email. Pass --from-email / --smtp-user or set SMTP_FROM / SMTP_USER. "
+            "Ensure this exact address is listed in Amazon's Approved Personal Document E-mail List."
+        )
+    if not smtp_user.strip():
+        raise ValueError(
+            "Missing SMTP username. Pass --smtp-user or set SMTP_USER in your environment."
+        )
+    if not smtp_password:
+        raise ValueError(
+            "Missing SMTP password. Set SMTP_PASSWORD in your environment (never hardcode passwords "
+            "in files) or pass --smtp-password."
+        )
+
+    msg = build_kindle_email_message(
+        target,
+        resolved_from,
+        epub_paths,
+        subject=resolved_subject,
+        body=body,
+    )
+
+    ssl_ctx = ssl.create_default_context()
+    try:
+        if smtp_ssl:
+            with smtplib.SMTP_SSL(host, resolved_port, timeout=timeout, context=ssl_ctx) as server:
+                server.login(smtp_user.strip(), smtp_password)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(host, resolved_port, timeout=timeout) as server:
+                server.ehlo()
+                server.starttls(context=ssl_ctx)
+                server.ehlo()
+                server.login(smtp_user.strip(), smtp_password)
+                server.send_message(msg)
+    except smtplib.SMTPAuthenticationError as exc:
+        raise RuntimeError(
+            f"SMTP authentication failed for {smtp_user.strip()!r} on {host}:{resolved_port}. "
+            "Check SMTP_USER and SMTP_PASSWORD — Gmail, iCloud, and Outlook require an App Password "
+            f"when 2FA is enabled. ({exc})"
+        ) from exc
+    except smtplib.SMTPSenderRefused as exc:
+        raise RuntimeError(
+            f"SMTP server rejected sender {resolved_from!r}: {exc}. Verify SMTP_FROM matches your "
+            "authenticated SMTP account and is listed in Amazon's Approved Personal Document E-mail List."
+        ) from exc
+    except smtplib.SMTPRecipientsRefused as exc:
+        raise RuntimeError(
+            f"SMTP server rejected recipient {target!r}: {exc}. Double-check your Send-to-Kindle "
+            "email address in Amazon Manage Your Content and Devices."
+        ) from exc
+    except (smtplib.SMTPException, OSError) as exc:
+        raise RuntimeError(
+            f"Failed to send email via {host}:{resolved_port}: {exc}. Check SMTP host/port/TLS "
+            f"settings and confirm {resolved_from!r} is on Amazon's Approved Personal Document E-mail List."
+        ) from exc
+
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Subcommand handlers
 # ---------------------------------------------------------------------------
 
@@ -2098,6 +2648,22 @@ def _extract_manifest_article(
         if not url:
             return None, None, "Missing required field 'url'"
         article, fetch_err = fetch_url_article(url, timeout=timeout)
+        excerpt = str(item.get("fallback_body") or "")
+        if excerpt:
+            excerpt_xhtml, excerpt_words = sanitize_html_fragment(excerpt, base_url=url)
+            fetched_words = article["word_count"] if article else 0
+            if excerpt_words >= RSS_FALLBACK_MIN_WORDS and fetched_words < max(min_words, excerpt_words):
+                return {
+                    "kind": "url",
+                    "title": str(item.get("title") or "Untitled").strip(),
+                    "author": str(item.get("author") or "").strip(),
+                    "date": str(item.get("date") or "").strip(),
+                    "source": str(item.get("source") or "").strip(),
+                    "url": url,
+                    "body_xhtml": excerpt_xhtml,
+                    "word_count": excerpt_words,
+                    "excerpt_only": True,
+                }, None, None
         if fetch_err or article is None:
             return None, fetch_err or "Failed to extract article", None
         word_count = article["word_count"]
@@ -2165,8 +2731,8 @@ def cmd_convert(args: argparse.Namespace) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     inputs = list(args.inputs or [])
-    if not inputs and not args.manifest:
-        raise SystemExit("Error: provide at least one URL/file input or --manifest")
+    if not inputs and not args.manifest and not args.rss:
+        raise SystemExit("Error: provide at least one URL/file input, --manifest, or --rss")
 
     newspaper_mode = bool(args.newspaper)
     include_cover = not bool(args.no_cover)
@@ -2175,7 +2741,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
     errors: list[dict[str, Any]] = []
     used_paths: set[Path] = set()
     newspaper_articles: list[dict[str, Any]] = []
-    single_input = (not newspaper_mode) and len(inputs) == 1 and not args.manifest
+    single_input = (not newspaper_mode) and len(inputs) == 1 and not args.manifest and not args.rss
 
     for raw in inputs:
         is_url = raw.lower().startswith(("http://", "https://"))
@@ -2368,12 +2934,16 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 "error": f"{exc.__class__.__name__}: {exc}",
             })
 
-    if args.manifest:
-        try:
-            candidates = _load_manifest_items(args.manifest)
-        except Exception as exc:
-            errors.append({"input": args.manifest, "error": f"{exc.__class__.__name__}: {exc}"})
-            candidates = []
+    if args.manifest or args.rss:
+        candidates: list[Any] = []
+        if args.manifest:
+            try:
+                candidates = list(_load_manifest_items(args.manifest))
+            except Exception as exc:
+                errors.append({"input": args.manifest, "error": f"{exc.__class__.__name__}: {exc}"})
+        candidates.extend({"kind": "rss", "url": feed} for feed in args.rss)
+        candidates, feed_errors = expand_feed_items(candidates, args)
+        errors.extend({"input": err["url"], "error": err["error"]} for err in feed_errors)
 
         for idx, item in enumerate(candidates):
             if not isinstance(item, dict):
@@ -2443,8 +3013,27 @@ def cmd_convert(args: argparse.Namespace) -> int:
             "stories": [a["title"] for a in newspaper_articles],
         })
 
-    print(json.dumps({"converted": converted, "errors": errors}, ensure_ascii=False))
-    return 0 if not errors else 1
+    output: dict[str, Any] = {"converted": converted, "errors": errors}
+    rc = 0 if not errors else 1
+
+    if getattr(args, "send_kindle", None):
+        epub_paths = [Path(e["epub_path"]) for e in converted if e.get("epub_path")]
+        if epub_paths:
+            try:
+                cfg = _resolve_kindle_config(args)
+                delivery = send_epubs_to_kindle(epub_paths, **cfg)
+                for warning in delivery.get("warnings", []):
+                    print(f"Warning: {warning}", file=sys.stderr)
+                output["kindle_delivery"] = delivery
+            except (ValueError, RuntimeError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                output["kindle_delivery"] = {"status": "error", "error": str(exc)}
+                rc = 1
+        else:
+            output["kindle_delivery"] = {"status": "skipped", "reason": "No EPUBs generated to send"}
+
+    print(json.dumps(output, ensure_ascii=False))  # pragma: allowlist secret
+    return rc
 
 
 def cmd_state(args: argparse.Namespace) -> int:
@@ -2496,6 +3085,7 @@ def cmd_state(args: argparse.Namespace) -> int:
         "email_message_ids": email_ids,
         "attachment_ids": attachment_ids,
         "urls": urls,
+        "feed_entry_ids": sorted(SentIndex(items).feed_entry_ids),
         "count": len(items),
     }
     print(json.dumps(result, ensure_ascii=False))
@@ -2504,7 +3094,7 @@ def cmd_state(args: argparse.Namespace) -> int:
 
 def _build_record_metadata(item: dict[str, Any], resolved_title: str) -> dict[str, Any]:
     meta: dict[str, Any] = {"title": resolved_title}
-    for key in ("url", "bookmark_id", "email_message_id", "attachment_id"):
+    for key in ("url", "bookmark_id", "email_message_id", "attachment_id", "feed_entry_id"):
         val = item.get(key)
         if val is not None and str(val).strip():
             meta[key] = str(val).strip()
@@ -2519,7 +3109,11 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
     sent_data = load_sent(state_file, create_if_missing=False)
     index = SentIndex(sent_data["items"])
-    candidates = _load_manifest_items(args.manifest)
+    if not args.manifest and not args.rss:
+        raise SystemExit("Error: provide --manifest or --rss")
+    candidates = list(_load_manifest_items(args.manifest)) if args.manifest else []
+    candidates.extend({"kind": "rss", "url": feed} for feed in args.rss)
+    candidates, feed_errors = expand_feed_items(candidates, args)
 
     newspaper_mode = bool(getattr(args, "newspaper", None))
     include_cover = not bool(getattr(args, "no_cover", None))
@@ -2529,7 +3123,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     newspaper_articles: list[dict[str, Any]] = []
     skipped_duplicate: list[dict[str, Any]] = []
     skipped_unreadable: list[dict[str, Any]] = []
-    errors: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = list(feed_errors)
     used_paths: set[Path] = set()
 
     for idx, item in enumerate(candidates):
@@ -2683,15 +3277,33 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     prepared_path = out_dir / "prepared.json"
     atomic_write_json(prepared_path, {"items": record_items})
 
-    summary = {
+    summary: dict[str, Any] = {
         "ready": ready,
         "skipped_duplicate": skipped_duplicate,
         "skipped_unreadable": skipped_unreadable,
         "errors": errors,
         "prepared_file": str(prepared_path),
     }
+    rc = 0
+
+    if getattr(args, "send_kindle", None):
+        epub_paths = [Path(e["epub_path"]) for e in ready if e.get("epub_path")]
+        if epub_paths:
+            try:
+                cfg = _resolve_kindle_config(args)
+                delivery = send_epubs_to_kindle(epub_paths, **cfg)
+                for warning in delivery.get("warnings", []):
+                    print(f"Warning: {warning}", file=sys.stderr)
+                summary["kindle_delivery"] = delivery
+            except (ValueError, RuntimeError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                summary["kindle_delivery"] = {"status": "error", "error": str(exc)}
+                rc = 1
+        else:
+            summary["kindle_delivery"] = {"status": "skipped", "reason": "No new EPUBs ready to send"}
+
     print(json.dumps(summary, ensure_ascii=False))
-    return 0
+    return rc
 
 
 def cmd_record(args: argparse.Namespace) -> int:
@@ -2731,7 +3343,7 @@ def cmd_record(args: argparse.Namespace) -> int:
             continue
 
         record: dict[str, Any] = {"title": str(meta.get("title") or "Untitled").strip()}
-        for key in ("url", "bookmark_id", "email_message_id", "attachment_id"):
+        for key in ("url", "bookmark_id", "email_message_id", "attachment_id", "feed_entry_id"):
             val = meta.get(key)
             if val is not None and str(val).strip():
                 record[key] = str(val).strip()
@@ -2756,10 +3368,166 @@ def cmd_record(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fetch_rss(args: argparse.Namespace) -> int:
+    index = SentIndex(load_sent(Path(args.state_file))["items"])
+    feeds = [{"kind": "rss", "url": feed} for feed in args.feeds]
+    entries, errors = expand_feed_items(feeds, args)
+
+    items: list[Any] = []
+    if args.append and args.out != "-" and Path(args.out).exists():
+        items = list(_load_manifest_items(args.out))
+        for item in items:
+            if isinstance(item, dict):
+                index.add(item)
+
+    added = 0
+    skipped_duplicate = 0
+    for entry in entries:
+        if index.duplicate_reason(entry, kind=entry["kind"]):
+            skipped_duplicate += 1
+            continue
+        index.add(entry)
+        items.append(entry)
+        added += 1
+
+    for err in errors:
+        print(f"Warning: {err['url']}: {err['error']}", file=sys.stderr)
+    if args.out == "-":
+        print(json.dumps({"items": items}, ensure_ascii=False))  # pragma: allowlist secret
+    else:
+        atomic_write_json(Path(args.out), {"items": items})
+        print(json.dumps({
+            "manifest": args.out,
+            "added": added,
+            "total": len(items),
+            "skipped_duplicate": skipped_duplicate,
+            "errors": errors,
+        }, ensure_ascii=False))  # pragma: allowlist secret
+    return 1 if len(errors) == len(feeds) else 0
+
+
+def cmd_send_kindle(args: argparse.Namespace) -> int:
+    epub_paths = [Path(p) for p in args.epubs]
+    try:
+        cfg = _resolve_kindle_config(args)
+        result = send_epubs_to_kindle(epub_paths, **cfg)
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))  # pragma: allowlist secret
+        return 1
+
+    for warning in result.get("warnings", []):
+        print(f"Warning: {warning}", file=sys.stderr)
+    print(json.dumps(result, ensure_ascii=False))  # pragma: allowlist secret
+    return 0
+
+
+def _add_feed_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--limit",
+        type=_positive_int,
+        default=DEFAULT_RSS_LIMIT,
+        help=f"Newest entries to consider per feed (default: {DEFAULT_RSS_LIMIT})",
+    )
+    parser.add_argument(
+        "--since-hours",
+        type=_positive_float,
+        default=None,
+        help="Ignore feed entries published more than this many hours ago (undated entries are kept)",
+    )
+    parser.add_argument(
+        "--no-fetch-full",
+        action="store_true",
+        help="Use the feed's own text even when it is only an excerpt, instead of fetching the article",
+    )
+
+
+def _add_kindle_args(
+    parser: argparse.ArgumentParser,
+    *,
+    include_send_flag: bool,
+    allow_timeout_alias: bool = False,  # pragma: allowlist secret
+) -> None:
+    if include_send_flag:
+        parser.add_argument(
+            "--send-kindle",
+            action="store_true",
+            help="Email the generated .epub file(s) to --kindle-email (or KINDLE_EMAIL) via SMTP",
+        )
+    parser.add_argument(
+        "--kindle-email",
+        default="",
+        help="Destination Send-to-Kindle email (or set KINDLE_EMAIL env var)",
+    )
+    parser.add_argument(
+        "--from-email",
+        default="",
+        help="Approved sender From: address (or set SMTP_FROM; defaults to SMTP_USER)",
+    )
+    parser.add_argument(
+        "--smtp-host",
+        default="",
+        help="SMTP server hostname (or set SMTP_HOST, e.g. smtp.gmail.com)",
+    )
+    parser.add_argument(
+        "--smtp-port",
+        type=int,
+        default=None,
+        help="SMTP server port (or set SMTP_PORT; defaults to 587 for STARTTLS or 465 with --smtp-ssl)",
+    )
+    parser.add_argument(
+        "--smtp-ssl",
+        action="store_true",
+        help="Use implicit TLS (SMTP_SSL, typically port 465) instead of STARTTLS (or set SMTP_SSL=1)",
+    )
+    parser.add_argument(
+        "--smtp-user",
+        default="",
+        help="SMTP login username (or set SMTP_USER env var)",
+    )
+    parser.add_argument(
+        "--smtp-password",
+        default="",
+        help="SMTP login password / App Password (prefer SMTP_PASSWORD env var; never hardcode in files)",
+    )
+    parser.add_argument(
+        "--subject",
+        default="",
+        help="Optional email subject line",
+    )
+    parser.add_argument(
+        "--body",
+        default="",
+        help="Optional plain-text email body",
+    )
+    if allow_timeout_alias:
+        parser.add_argument(
+            "--smtp-timeout",
+            "--timeout",
+            dest="smtp_timeout",
+            type=int,
+            default=DEFAULT_SMTP_TIMEOUT,
+            help=f"SMTP connection timeout in seconds (default: {DEFAULT_SMTP_TIMEOUT})",
+        )
+    else:
+        parser.add_argument(
+            "--smtp-timeout",
+            dest="smtp_timeout",
+            type=int,
+            default=DEFAULT_SMTP_TIMEOUT,
+            help=f"SMTP connection timeout in seconds (default: {DEFAULT_SMTP_TIMEOUT})",
+        )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate attachments and print what would be emailed without connecting to SMTP",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="to_epub.py",
-        description="Convert web articles, HTML, Markdown, or text into clean e-ink EPUB 3 files.",
+        description="Convert web articles, HTML, Markdown, or text into clean e-ink EPUB 3 files and optionally deliver them to Kindle.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -2816,6 +3584,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Overwrite existing EPUB with the same filename instead of adding a numeric suffix",
     )
+    p_conv.add_argument(
+        "--rss",
+        action="append",
+        default=[],
+        metavar="FEED",
+        help="RSS/Atom feed URL (or local file) to include; repeat for several feeds",
+    )
+    _add_feed_args(p_conv)
+    _add_kindle_args(p_conv, include_send_flag=True)
     p_conv.set_defaults(func=cmd_convert)
 
     p_state = sub.add_parser("state", help="Print known IDs and URLs from the state JSON file")
@@ -2829,7 +3606,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_state.set_defaults(func=cmd_state)
 
     p_prep = sub.add_parser("prepare", help="Deduplicate and prepare EPUBs from a JSON manifest")
-    p_prep.add_argument("--manifest", required=True, help="Path to manifest JSON (or '-' for stdin)")
+    p_prep.add_argument("--manifest", default="", help="Path to manifest JSON (or '-' for stdin)")
     p_prep.add_argument(
         "--out-dir",
         default=str(DEFAULT_OUT_DIR),
@@ -2865,6 +3642,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--language", default="en", help="EPUB language tag (default: en)")
     p_prep.add_argument("--min-words", type=int, default=250, help="Minimum words for url articles (default: 250)")
     p_prep.add_argument("--timeout", type=int, default=25, help="HTTP timeout in seconds (default: 25)")
+    p_prep.add_argument(
+        "--rss",
+        action="append",
+        default=[],
+        metavar="FEED",
+        help="RSS/Atom feed URL (or local file) to include; repeat for several feeds",
+    )
+    _add_feed_args(p_prep)
+    _add_kindle_args(p_prep, include_send_flag=True)
     p_prep.set_defaults(func=cmd_prepare)
 
     p_rec = sub.add_parser("record", help="Record delivered items in the state JSON file (idempotent)")
@@ -2888,6 +3674,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional IANA timezone name for timestamps (e.g. UTC, America/New_York); defaults to local system timezone",
     )
     p_rec.set_defaults(func=cmd_record)
+
+    p_rss = sub.add_parser("fetch-rss", help="Write new RSS/Atom entries to a manifest JSON file")
+    p_rss.add_argument("feeds", nargs="+", metavar="FEED", help="RSS/Atom feed URLs (or local files)")
+    p_rss.add_argument(
+        "--out",
+        default="manifest.json",
+        help="Manifest file to write, or '-' for stdout (default: ./manifest.json)",
+    )
+    p_rss.add_argument(
+        "--append",
+        action="store_true",
+        help="Add to an existing manifest instead of replacing it",
+    )
+    p_rss.add_argument(
+        "--state-file",
+        "--sent-file",
+        dest="state_file",
+        default=str(DEFAULT_STATE_FILE),
+        help="Path to state JSON file used to skip delivered entries (default: ./sent.json)",
+    )
+    p_rss.add_argument("--timeout", type=int, default=25, help="HTTP timeout in seconds (default: 25)")
+    _add_feed_args(p_rss)
+    p_rss.set_defaults(func=cmd_fetch_rss)
+
+    p_send = sub.add_parser(
+        "send-kindle",
+        help="Email one or more .epub files to a Send-to-Kindle address via SMTP",
+    )
+    p_send.add_argument(
+        "epubs",
+        nargs="+",
+        metavar="EPUB_FILE",
+        help="One or more .epub files to attach and email to Kindle",
+    )
+    _add_kindle_args(p_send, include_send_flag=False, allow_timeout_alias=True)  # pragma: allowlist secret
+    p_send.set_defaults(func=cmd_send_kindle)
 
     return parser
 

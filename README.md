@@ -141,6 +141,35 @@ python3 skills/install-githubsync/scripts/to_epub.py convert \
   --out /path/to/reading-repo/epubs
 ```
 
+- **RSS / Atom feeds (`--rss`, `fetch-rss`):** pulls new feed entries, fetches the full article when the feed only has an excerpt, and skips anything already in `sent.json`.
+
+```sh
+python3 skills/install-githubsync/scripts/to_epub.py prepare \
+  --rss https://example.com/feed.xml --since-hours 48 \
+  --newspaper --out-dir ./out
+```
+
+### Your own daily paper, on a schedule
+
+[`skills/install-githubsync/references/sources-and-routine.md`](skills/install-githubsync/references/sources-and-routine.md) shows how to connect **email newsletters**, **X bookmarks and threads**, and **RSS feeds**, and how to run it every day in **Grok Bot**, **Claude Code**, **Codex** or **Langdock**. For feeds alone there is a GitHub Actions workflow that needs no agent. It delivers to KOReader or to a stock Kindle by email.
+
+Install a skill into your agent with:
+
+```sh
+npx skills add nhoelterhoff/githubsync.koplugin --skill install-githubsync   # KOReader
+npx skills add nhoelterhoff/githubsync.koplugin --skill setup-kindle-email   # stock Kindle, by email
+```
+
+## No KOReader? Use Send-to-Kindle Email
+
+Have a stock Kindle without KOReader or a jailbreak? You can still receive the same single-article EPUBs and Daily Edition magazines via Amazon's **Send-to-Kindle email** (`<name>@kindle.com`) using the exact same `to_epub.py` script (`send-kindle` subcommand or `--send-kindle` flag).
+
+Paste this repository URL into your AI assistant with:
+
+> Set up Send-to-Kindle email delivery for my Kindle following `skills/setup-kindle-email/SKILL.md` in `https://github.com/nhoelterhoff/githubsync.koplugin`.
+
+See [`skills/setup-kindle-email/SKILL.md`](skills/setup-kindle-email/SKILL.md) for the full playbook — finding your `@kindle.com` address, approving the sender in Amazon's **Approved Personal Document E-mail List**, and pushing issues via SMTP (`to_epub.py send-kindle`) or your assistant's email connector.
+
 ## Recommended KOReader Setup & Companion Plugins
 
 Pair `githubsync.koplugin` with these plugins and built-in KOReader features for a newspaper-grade reading setup:
