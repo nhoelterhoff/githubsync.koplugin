@@ -9,13 +9,19 @@ NetworkMgr / LuaSocket) under Xvfb against the local mock GitHub server.
 local DataStorage = require("datastorage")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
+local Event = require("ui/event")
 local FileManager = require("apps/filemanager/filemanager")
+local NetworkMgr = require("ui/network/manager")
+local ReaderUI = require("apps/reader/readerui")
 local UIManager = require("ui/uimanager")
 local logger = require("logger")
 
 local RESULT_FILE = os.getenv("E2E_RESULT_FILE")
 local SCREENSHOT_DIR = os.getenv("E2E_SCREENSHOT_DIR")
 local DOWNLOAD_DIR = os.getenv("E2E_DOWNLOAD_DIR")
+
+-- KOReader's statistics plugin cannot open the fake statistics.sqlite3 from step 5.
+G_reader_settings:saveSetting("plugins_disabled", { statistics = true }) -- luacheck: globals G_reader_settings
 
 local results = {}
 local failed = 0
@@ -130,6 +136,36 @@ local function find_shown_text(pattern)
         end
     end
     return nil
+end
+
+-- Longer than the plugin's delay before it pushes notes.
+local PUSH_WAIT = 6.5
+local orig_is_connected
+
+local function save_highlight(reader, text)
+    local pos = reader.document:getXPointer()
+    reader.highlight.selected_text = { text = text, pos0 = pos, pos1 = pos }
+    reader.highlight:saveHighlight()
+    reader.highlight:clear()
+end
+
+--- Type a note for the first annotation and press the dialog's Save button.
+local function edit_note(reader, text)
+    shown_widgets = {}
+    reader.bookmark:setBookmarkNote(1, nil, nil, function() end)
+    for i = 1, #shown_widgets do
+        local dialog = shown_widgets[i].widget
+        if dialog.setInputText and dialog.buttons then
+            dialog:setInputText(text)
+            for _, button in ipairs(dialog.buttons[1]) do
+                if button.is_enter_default then
+                    button.callback()
+                    return
+                end
+            end
+        end
+    end
+    error("note dialog not found")
 end
 
 local function run_e2e()
@@ -294,6 +330,7 @@ local function run_e2e()
             local arch_done = find_shown_text("GitHub Sync finished.")
             local arch_cnt = find_shown_text("Archived: 1")
             local hl_cnt = find_shown_text("Highlights backed up: 1")
+            local notes_cnt = find_shown_text("Note files pushed: 1")
             local stats_yes = find_shown_text("Reading stats backed up: yes")
             capture_screenshot("02_archive_and_stats.png")
             close_modals(fm)
@@ -301,6 +338,7 @@ local function run_e2e()
             local arch_ok = arch_done ~= nil
                 and arch_cnt ~= nil
                 and hl_cnt ~= nil
+                and notes_cnt ~= nil
                 and stats_yes ~= nil
                 and not file_exists(small_path)
                 and file_exists(large_path)
@@ -341,6 +379,71 @@ local function run_e2e()
                 up_to_date_text or "expected up to date"
             )
         end,
+
+        -- Step 8: Open a real book in the Reader.
+        function()
+            ReaderUI:showReader(large_path)
+            return 3
+        end,
+
+        -- Step 9: Save a highlight through KOReader's own code, which sends AnnotationsModified.
+        function()
+            local reader = ReaderUI.instance
+            local loaded = reader ~= nil and reader.githubsync ~= nil
+            record("reader_plugin_loaded", loaded, loaded and reader.document.file or "no reader or plugin")
+            if not loaded then
+                error("reader did not open")
+            end
+            close_modals(reader)
+            save_highlight(reader, "E2E auto-synced highlight.")
+            return PUSH_WAIT
+        end,
+
+        -- Step 10: Edit the note twice. The second edit keeps the annotation type, so KOReader sends no event.
+        function()
+            edit_note(ReaderUI.instance, "E2E first note.")
+            return PUSH_WAIT
+        end,
+        function()
+            edit_note(ReaderUI.instance, "E2E edited note.")
+            capture_screenshot("04_reader_edited_note.png")
+            return PUSH_WAIT
+        end,
+
+        -- Step 11: Offline edits stay silent and are pushed on reconnect.
+        function()
+            orig_is_connected = NetworkMgr.isConnected
+            NetworkMgr.isConnected = function() return false end -- pragma: allowlist secret
+            shown_widgets = {}
+            save_highlight(ReaderUI.instance, "E2E offline highlight.")
+            return PUSH_WAIT
+        end,
+        function()
+            record("offline_is_silent", #shown_widgets == 0, "widgets shown: " .. #shown_widgets)
+            NetworkMgr.isConnected = orig_is_connected
+            UIManager:broadcastEvent(Event:new("NetworkConnected"))
+            return 3
+        end,
+
+        -- Step 12: Close the book right after a highlight, before the delay has passed.
+        function()
+            local reader = ReaderUI.instance
+            save_highlight(reader, "E2E highlight before closing.")
+            reader:onClose()
+            reader:showFileManager(large_path)
+            return PUSH_WAIT
+        end,
+
+        -- Step 13: Everything is on GitHub, so Sync now compares blob SHAs and uploads no note.
+        function()
+            close_modals(FileManager.instance)
+            FileManager.instance.githubsync:onSyncNow()
+            local done = find_shown_text("GitHub Sync finished.")
+            local none = find_shown_text("Note files pushed: 0")
+            capture_screenshot("05_notes_in_sync.png")
+            close_modals(FileManager.instance)
+            record("notes_in_sync", none ~= nil, done or "missing sync dialog")
+        end,
     }
 
     local idx = 1
@@ -352,6 +455,7 @@ local function run_e2e()
         end
         local step = steps[idx]
         idx = idx + 1
+        -- A step returns the seconds to wait for scheduled work before the next one.
         local ok, err = pcall(step)
         if not ok then
             record(
@@ -363,7 +467,7 @@ local function run_e2e()
             UIManager:quit(1)
             return
         end
-        UIManager:nextTick(next_step)
+        UIManager:scheduleIn(tonumber(err) or 0, next_step)
     end
 
     UIManager:nextTick(next_step)

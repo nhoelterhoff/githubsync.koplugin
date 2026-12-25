@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Highlights and notes are pushed to `notes/` as one Markdown file per book (`sync_notes`, `notes_path`). Only files whose Git blob SHA differs from GitHub's are uploaded.
+- **Auto-sync notes on save** (`auto_sync_notes`): a book's file is pushed a few seconds after a highlight or note is added, edited, or deleted. Offline changes wait silently for Wi-Fi or the next sync.
+- A clear message when the GitHub App or token lacks **Contents: Read and write**. Books keep downloading.
+
+### Changed
+
+- With notes sync on, a finished or removed book stays on the device until its notes are on GitHub.
+
 ## [0.3.1] - 2026-12-25
 
 ### Added

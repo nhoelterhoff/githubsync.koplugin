@@ -6,7 +6,7 @@ local MockGitHub = {}
 MockGitHub.__index = MockGitHub
 
 local function blob_sha(content)
-    return Hash.sha256(content or ""):sub(1, 40)
+    return Hash.git_blob_sha(content)
 end
 
 function MockGitHub:new(opts)
@@ -27,6 +27,7 @@ function MockGitHub:new(opts)
         fail_delete = false,
         fail_put_paths = {},
         fail_delete_paths = {},
+        deny_put = nil, -- { status, message } returned for every PUT
         requests = {},
     }
     return setmetatable(obj, self)
@@ -171,6 +172,9 @@ function MockGitHub:request(opts)
     end
 
     if contents_path and method == "PUT" then
+        if self.deny_put then
+            return self.deny_put[1], Json.encode({ message = self.deny_put[2] })
+        end
         if self.fail_put or self.fail_put_paths[contents_path] then
             return 500, Json.encode({ message = "put failed" })
         end
@@ -180,9 +184,13 @@ function MockGitHub:request(opts)
         end
         local content = Base64.decode(payload.content)
         local existing = self.files[contents_path]
-        if existing and payload.sha and payload.sha ~= existing.sha then
+        if existing and not payload.sha then
+            return 422, Json.encode({ message = "Invalid request.\n\n\"sha\" wasn't supplied." })
+        end
+        if existing and payload.sha ~= existing.sha then
             return 409, Json.encode({ message = "conflict" })
         end
+        self.requests[#self.requests].put = { path = contents_path, sha = payload.sha, message = payload.message }
         self.files[contents_path] = {
             content = content,
             sha = blob_sha(content),

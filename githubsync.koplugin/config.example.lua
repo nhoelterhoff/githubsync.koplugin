@@ -46,6 +46,7 @@ return {
     metadata_path = "metadata",
     stats_path = "stats",
     archive_path = "archive",
+    notes_path = "notes",
 
     -- Where downloaded EPUBs are stored on the device.
     -- Leave unset to use a platform default:
@@ -70,6 +71,13 @@ return {
 
     -- Upload Markdown highlights and raw metadata sidecars.
     sync_highlights = true,
+
+    -- Keep one Markdown file per book with highlights and notes in notes_path.
+    sync_notes = true,
+
+    -- Push that file a few seconds after a highlight or note is saved, if the
+    -- device is already online. Otherwise it waits for Wi-Fi or the next sync.
+    auto_sync_notes = true,
 
     -- Upload KOReader's statistics.sqlite3 when it changes.
     sync_stats = true,

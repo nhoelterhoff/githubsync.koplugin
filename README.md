@@ -13,6 +13,7 @@ It is meant to be reused. Point it at your own private or public repo, drop book
 - Downloads new or changed `.epub` files from your repository into a local folder.
 - Skips files whose Git blob SHA has not changed.
 - Backs up highlights, bookmarks, and progress as Markdown plus the raw KOReader sidecar.
+- Keeps one clean Markdown file per book with your highlights and notes in `notes/`, pushed a few seconds after you save one.
 - Uploads `statistics.sqlite3` when reading stats change.
 - Archives finished books from `epubs/` to `archive/` instead of deleting them.
 - Optionally mirrors remote removals: if a book disappears from `epubs/`, the local copy is removed only after its highlights are backed up.
@@ -33,13 +34,14 @@ Agents automatically pick up [AGENTS.md](AGENTS.md) and [skills/install-githubsy
 
 1. **Create a private reading repository on GitHub**
    - Create a GitHub repository (private if your books should stay private).
-   - Add an `epubs/` folder with at least one `.epub` (the plugin creates `archive/`, `highlights/`, `metadata/`, and `stats/` automatically on first write):
+   - Add an `epubs/` folder with at least one `.epub` (the plugin creates `archive/`, `highlights/`, `metadata/`, `notes/`, and `stats/` automatically on first write):
 
      ```
      epubs/         books you want on the reader
      archive/       finished books moved off the active shelf
      highlights/    Markdown exports
      metadata/      raw KOReader sidecar backups
+     notes/         your highlights and notes, one Markdown file per book
      stats/         statistics.sqlite3
      ```
 
@@ -104,6 +106,31 @@ If any of those steps fails, that book is left untouched so nothing is lost. The
 
 To keep a finished book on the reader, set `archive_on_read = false` or turn off **Archive finished books** in the Settings menu.
 
+## Highlights & notes (`notes/`)
+
+Every book with at least one highlight or note gets one Markdown file, named after the EPUB: `epubs/2026-12-25 — The Daily Edition.epub` becomes `notes/2026-12-25 — The Daily Edition.md`. Subfolders are kept. Watch the folder with a script, an agent, or a GitHub Action (`on: push: paths: ["notes/**"]`).
+
+```markdown
+# Atomic Habits
+
+- **Author:** James Clear
+- **File:** Atomic Habits.epub
+
+## The Fundamentals · Page 189 · 2025-01-30 16:52:58
+
+> You do not rise to the level of your goals. You fall to the level of your systems.
+
+**Note:** Remember this on hard days.
+```
+
+- **On save:** about 5 seconds after you add, edit, or delete a highlight or note, the plugin pushes that book's file. It waits while a dialog or the keyboard is open. The upload itself can pause the page for a moment.
+- **Offline:** nothing happens and nothing pops up. The notes go out when Wi-Fi connects or with the next sync.
+- **Only real changes are committed.** The file contains no export time or reading progress, and its Git blob SHA is compared with GitHub's first. Page numbers depend on the font size, so changing it can update a file.
+- **One way, device to GitHub.** Edits you make in `notes/` are overwritten by the next sync, so write your own thoughts elsewhere. If you delete all highlights in a book, its last file stays on GitHub.
+- **Permission:** pushing needs **Contents: Read and write**. If it is missing, books still download and the plugin tells you what to change.
+
+`notes/` differs from `highlights/`, which is the backup made before a book is removed: it also lists bookmarks, progress, and the export time.
+
 ## Menu
 
 **Tools → GitHub Sync** (pinned to the top of Page 1 of the **Tools** menu)
@@ -113,10 +140,19 @@ To keep a finished book on the reader, set `archive_on_read = false` or turn off
 - **Check for plugin update (vX.Y.Z)** — shows the installed version, manually checks GitHub for a newer one with an e-ink progress bar, and prompts to restart KOReader after updating
 - **Settings**
   - **Account & repository** — **Sign in with GitHub**, **Select repository** (switch your synced GitHub repository right on the e-reader), and **Sign out** (clears `githubsync_auth.json`)
-  - **Sync & folder settings** — auto-sync, auto-update plugin, archive finished books, mirror-delete, highlight backup, stats backup, set/reset download folder
+  - **Sync & folder settings** — auto-sync, auto-update plugin, archive finished books, mirror-delete, highlight backup, **Sync highlights & notes**, **Auto-sync notes on save**, stats backup, set/reset download folder
   - **Diagnostics** — **Test connection** (checks the token and repository), **Last sync status** (timestamp, result, repository, auth mode, installed plugin version, and last error), and **Reload config file**
 
 Automatic sync runs on Wi-Fi connect, resume, and book close, at most once per `min_sync_interval_sec` (default 1800). If the device is offline, automatic sync skips quietly and waits for Wi-Fi. It does not open the "Connecting to Wi-Fi" dialog.
+
+### Recommended KOReader Wi-Fi settings for hands-free Auto-sync
+
+KOReader drops Wi-Fi when the device sleeps and, by default, leaves it off on wake. Auto-sync never turns Wi-Fi on itself, so it sees the device as offline until Wi-Fi is back. Two settings under **Top menu → ⚙️ (Settings) → Network** fix that:
+
+1. **Restore Wi-Fi connection on resume** → **On**. KOReader reconnects on wake and Auto-sync runs by itself. This only works if Wi-Fi was on when you last used KOReader and you did not turn it off by hand. To save battery, also turn on **Disable Wi-Fi connection when inactive**, which switches Wi-Fi off after about 5 minutes or more without network activity (KOReader warns that this is unreliable on Kindle).
+2. **Action when Wi-Fi is off** → **Turn on** (instead of **Prompt**). **Sync now** then connects without the "Do you want to turn on Wi-Fi?" dialog.
+
+Labels are from KOReader v2026.07.1 and vary slightly between versions. Entries your device does not support are hidden; **Restore Wi-Fi connection on resume** exists on Kindle and Kobo, not on Android or PocketBook.
 
 ### One-tap sync via Gesture Manager
 
@@ -196,11 +232,14 @@ Pair `githubsync.koplugin` with these plugins and built-in KOReader features for
 | `highlights_path` | `highlights` | Markdown highlight exports |
 | `metadata_path` | `metadata` | Raw sidecar backups |
 | `stats_path` | `stats` | Reading statistics |
+| `notes_path` | `notes` | Highlights and notes, one Markdown file per book |
 | `download_dir` | platform default | Local folder for synced EPUBs |
 | `archive_on_read` | `true` | Move finished books to `archive/` |
 | `archive_percent_threshold` | `0.95` | Progress that counts as finished |
 | `mirror_delete` | `true` | Drop local copies removed from `epubs/` |
 | `sync_highlights` | `true` | Upload highlights and metadata |
+| `sync_notes` | `true` | Keep `notes_path` up to date |
+| `auto_sync_notes` | `true` | Push a book's notes right after a highlight or note is saved |
 | `sync_stats` | `true` | Upload `statistics.sqlite3` |
 | `auto_sync` | `true` | Sync on network, resume, and close |
 | `min_sync_interval_sec` | `1800` | Debounce for automatic sync |
@@ -250,6 +289,7 @@ The zip is written to `dist/githubsync.koplugin.zip` with `githubsync.koplugin/`
 - **Books do not download.** Confirm the files are `.epub` and live under `epubs_path` on the configured branch.
 - **A finished book is still on the device.** Open the book once so KOReader writes `percent_finished` or mark it complete. Then sync again. Check **Settings → Diagnostics → Last sync status** for an archive error.
 - **A book vanished locally.** If it left `epubs/` on GitHub, `mirror_delete` removes the local copy after backing up highlights. Look in `archive/`, `highlights/`, and `metadata/`.
+- **Notes are not pushed (HTTP 403 or 404).** The token may only read the repository. For Device Flow, give the GitHub App **Contents: Read and write**, accept the change on its installation page, and sign in again. For a PAT, edit it and set **Contents: Read and write**. Auto-sync resumes after the next successful **Sync now**.
 - **Stats were skipped.** `statistics.sqlite3` is uploaded only when it exists and is under GitHub's 100 MB file limit.
 
 ## Changelog, Contributing, and Security

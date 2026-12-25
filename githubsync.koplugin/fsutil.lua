@@ -243,6 +243,21 @@ function Fs.normalize(path)
     return joined == "" and "." or joined
 end
 
+--- Resolve symlinks (Android's /sdcard, for example). A missing file is
+-- resolved through its folder. Returns the path unchanged outside KOReader.
+function Fs.realpath(path)
+    local ffiutil = Compat.try_require("ffi/util")
+    if type(ffiutil) ~= "table" or type(ffiutil.realpath) ~= "function" then
+        return path
+    end
+    local resolved = ffiutil.realpath(path)
+    if resolved then
+        return resolved
+    end
+    local dir = ffiutil.realpath(Fs.dirname(path))
+    return dir and Fs.join(dir, Fs.basename(path)) or path
+end
+
 function Fs.is_within(path, root)
     if not path or not root then
         return false

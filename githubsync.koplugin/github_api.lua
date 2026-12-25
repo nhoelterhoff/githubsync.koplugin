@@ -326,6 +326,8 @@ local function copy_request_opts(opts, token)
 end
 
 function GitHubAPI:request(opts)
+    opts.timeout = opts.timeout or self.timeout
+    opts.maxtime = opts.maxtime or self.maxtime
     local req_opts = opts
     if self.auth and not opts._skip_auth_refresh then
         if self.auth:needs_refresh() then
@@ -524,16 +526,20 @@ local function is_epub(path)
     return path:lower():match("%.epub$") ~= nil
 end
 
+--- Returns the EPUB list, plus a path -> blob SHA map of the whole repository
+-- when GitHub returned a complete tree (nil if it had to be walked instead).
 function GitHubAPI:list_epubs()
     local prefix = self.config.epubs_path or "epubs"
     local tree, err = self:get_tree()
     local files = {}
+    local blobs = {}
 
     if tree and type(tree.tree) == "table" then
         for i = 1, #tree.tree do
             local entry = tree.tree[i]
             if entry.type == "blob" and type(entry.path) == "string" then
                 local path = entry.path
+                blobs[path] = entry.sha
                 local rel
                 if path == prefix then
                     rel = nil
@@ -554,7 +560,7 @@ function GitHubAPI:list_epubs()
             table.sort(files, function(a, b)
                 return a.rel < b.rel
             end)
-            return files
+            return files, blobs
         end
         -- Fall through to a contents walk if the recursive tree was cut off.
     elseif err then
@@ -672,7 +678,7 @@ function GitHubAPI:get_file_meta(remote_path)
         return nil
     end
     if code ~= 200 then
-        return nil, self:error_message(code, body)
+        return nil, self:error_message(code, body), code
     end
     local data, err = self:decode_json(body)
     if not data then
@@ -681,6 +687,9 @@ function GitHubAPI:get_file_meta(remote_path)
     return data
 end
 
+--- Create or update a file. `sha` is the blob being replaced: nil looks it up,
+-- any other falsy value means the file is known not to exist yet.
+-- Failures return nil, message, and the HTTP status when there was a response.
 function GitHubAPI:put_file(remote_path, content, message, sha)
     if type(content) ~= "string" then
         return nil, "content must be a string"
@@ -688,7 +697,7 @@ function GitHubAPI:put_file(remote_path, content, message, sha)
     if #content > GitHubAPI.MAX_UPLOAD_BYTES then
         return nil, "file exceeds GitHub's 100 MB upload limit"
     end
-    if not sha then
+    if sha == nil then
         local meta = self:get_file_meta(remote_path)
         if type(meta) == "table" and meta.sha then
             sha = meta.sha
@@ -725,7 +734,8 @@ function GitHubAPI:put_file(remote_path, content, message, sha)
     if not code then
         return nil, resp
     end
-    if code == 409 then
+    -- 409: the blob changed since `sha` was read. 422 without a SHA: it exists after all.
+    if code == 409 or (code == 422 and not payload.sha) then
         local meta = self:get_file_meta(remote_path)
         local retry_sha = type(meta) == "table" and meta.sha or nil
         code, resp = send(retry_sha)
@@ -734,7 +744,7 @@ function GitHubAPI:put_file(remote_path, content, message, sha)
         end
     end
     if code ~= 200 and code ~= 201 then
-        return nil, self:error_message(code, resp)
+        return nil, self:error_message(code, resp), code
     end
     local data = self.json.decode(resp)
     return data or true
