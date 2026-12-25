@@ -141,6 +141,16 @@ python3 skills/install-githubsync/scripts/to_epub.py convert \
   --out /path/to/reading-repo/epubs
 ```
 
+## No KOReader? Use Send-to-Kindle Email
+
+Have a stock Kindle without KOReader or a jailbreak? You can still receive the same single-article EPUBs and Daily Edition magazines via Amazon's **Send-to-Kindle email** (`<name>@kindle.com`) using the exact same `to_epub.py` script (`send-kindle` subcommand or `--send-kindle` flag).
+
+Paste this repository URL into your AI assistant with:
+
+> Set up Send-to-Kindle email delivery for my Kindle following `skills/setup-kindle-email/SKILL.md` in `https://github.com/nhoelterhoff/githubsync.koplugin`.
+
+See [`skills/setup-kindle-email/SKILL.md`](skills/setup-kindle-email/SKILL.md) for the full playbook — finding your `@kindle.com` address, approving the sender in Amazon's **Approved Personal Document E-mail List**, and pushing issues via SMTP (`to_epub.py send-kindle`) or your assistant's email connector.
+
 ## Recommended KOReader Setup & Companion Plugins
 
 Pair `githubsync.koplugin` with these plugins and built-in KOReader features for a newspaper-grade reading setup:

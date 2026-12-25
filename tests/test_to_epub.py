@@ -6,18 +6,23 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
+import smtplib
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 from xml.etree import ElementTree as ET
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "skills" / "install-githubsync" / "scripts" / "to_epub.py"
+KINDLE_SKILL_DIR = REPO_ROOT / "skills" / "setup-kindle-email"
+KINDLE_SKILL_MD = KINDLE_SKILL_DIR / "SKILL.md"
+KINDLE_WRAPPER_PATH = KINDLE_SKILL_DIR / "scripts" / "to_epub.py"
 
 
 def load_module():
@@ -709,6 +714,366 @@ date: 2026-12-25
         self.assertEqual(rc, 0)
         self.assertEqual(prep2["ready"], [])
         self.assertEqual(len(prep2["skipped_duplicate"]), 2)
+
+
+class SendKindleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.epub1 = self.root / "Daily Edition - 2026-12-25.epub"
+        to_epub.build_epub(self.epub1, "Daily Edition", "<p>Front page story for Kindle.</p>")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_cli(
+        self,
+        argv: list[str],
+        env_overrides: dict[str, str] | None = None,
+    ) -> tuple[int, dict, str]:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {
+                "KINDLE_EMAIL",
+                "SMTP_HOST",
+                "SMTP_PORT",
+                "SMTP_SSL",
+                "SMTP_USER",
+                "SMTP_PASSWORD",
+                "SMTP_FROM",
+            }
+        }
+        if env_overrides:
+            clean_env.update(env_overrides)
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc = to_epub.main(argv)
+        return rc, json.loads(out_buf.getvalue()), err_buf.getvalue()
+
+    def test_send_kindle_starttls_and_mime_headers(self) -> None:
+        mock_server = mock.MagicMock()
+        mock_smtp_cls = mock.MagicMock()
+        mock_smtp_cls.return_value.__enter__.return_value = mock_server
+
+        with mock.patch.object(to_epub.smtplib, "SMTP", mock_smtp_cls):
+            rc, result, err = self._run_cli([
+                "send-kindle",
+                str(self.epub1),
+                "--kindle-email",
+                "reader@kindle.com",
+                "--from-email",
+                "approved@example.com",
+                "--smtp-host",
+                "smtp.example.com",
+                "--smtp-user",
+                "mailer@example.com",
+                "--smtp-password",
+                "app-secret-pass",
+                "--subject",
+                "Evening Magazine",
+            ])
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(result["status"], "sent")
+        self.assertFalse(result["dry_run"])  # pragma: allowlist secret
+        self.assertEqual(result["to"], "reader@kindle.com")
+        self.assertEqual(result["from"], "approved@example.com")
+        self.assertEqual(result["smtp_port"], 587)
+        self.assertFalse(result["smtp_ssl"])  # pragma: allowlist secret
+        self.assertEqual(result["attachment_count"], 1)
+        self.assertEqual(result["warnings"], [])
+        self.assertNotIn("app-secret-pass", json.dumps(result))
+
+        mock_smtp_cls.assert_called_once_with("smtp.example.com", 587, timeout=30)
+        self.assertGreaterEqual(mock_server.ehlo.call_count, 2)
+        mock_server.starttls.assert_called_once()
+        mock_server.login.assert_called_once_with("mailer@example.com", "app-secret-pass")
+        mock_server.send_message.assert_called_once()
+
+        sent_msg = mock_server.send_message.call_args[0][0]
+        self.assertEqual(sent_msg["To"], "reader@kindle.com")
+        self.assertEqual(sent_msg["From"], "approved@example.com")
+        self.assertEqual(sent_msg["Subject"], "Evening Magazine")
+        attachments = list(sent_msg.iter_attachments())
+        self.assertEqual(len(attachments), 1)
+        self.assertEqual(attachments[0].get_content_type(), "application/epub+zip")
+        self.assertEqual(attachments[0].get_filename(), self.epub1.name)
+        self.assertEqual(attachments[0].get_payload(decode=True), self.epub1.read_bytes())
+
+    def test_send_kindle_smtp_ssl_default_port_465_and_env_vars(self) -> None:
+        mock_server = mock.MagicMock()
+        mock_ssl_cls = mock.MagicMock()
+        mock_ssl_cls.return_value.__enter__.return_value = mock_server
+
+        env = {
+            "KINDLE_EMAIL": "reader@kindle.com",
+            "SMTP_HOST": "smtp.fastmail.com",
+            "SMTP_USER": "sender@example.com",
+            "SMTP_PASSWORD": "env-app-password",
+        }
+        with mock.patch.object(to_epub.smtplib, "SMTP_SSL", mock_ssl_cls):
+            rc, result, err = self._run_cli(["send-kindle", str(self.epub1), "--smtp-ssl"], env_overrides=env)
+
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(result["status"], "sent")
+        self.assertEqual(result["smtp_port"], 465)
+        self.assertTrue(result["smtp_ssl"])
+        self.assertEqual(result["from"], "sender@example.com")
+        mock_ssl_cls.assert_called_once()
+        args, kwargs = mock_ssl_cls.call_args
+        self.assertEqual(args, ("smtp.fastmail.com", 465))
+        self.assertEqual(kwargs["timeout"], 30)
+        self.assertIn("context", kwargs)
+        mock_server.login.assert_called_once_with("sender@example.com", "env-app-password")
+        mock_server.send_message.assert_called_once()
+
+    def test_send_kindle_dry_run_skips_smtp_and_warns_non_kindle_domain(self) -> None:
+        with mock.patch.object(to_epub.smtplib, "SMTP") as mock_smtp, \
+             mock.patch.object(to_epub.smtplib, "SMTP_SSL") as mock_ssl:
+            rc, result, err = self._run_cli([
+                "send-kindle",
+                str(self.epub1),
+                "--kindle-email",
+                "custom-alias@example.com",
+                "--dry-run",
+            ])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["status"], "dry_run")
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(result["to"], "custom-alias@example.com")
+        self.assertEqual(result["attachment_count"], 1)
+        self.assertEqual(result["attachments"][0]["filename"], self.epub1.name)
+        self.assertEqual(result["attachments"][0]["size_bytes"], self.epub1.stat().st_size)
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertIn("@kindle.com", result["warnings"][0])
+        self.assertIn("@kindle.com", err)
+        mock_smtp.assert_not_called()
+        mock_ssl.assert_not_called()
+
+    def test_send_kindle_rejects_legacy_mobi_and_non_epub(self) -> None:
+        mobi = self.root / "legacy.mobi"
+        mobi.write_bytes(b"fake mobi content")
+        rc_mobi, res_mobi, _ = self._run_cli([
+            "send-kindle",
+            str(mobi),
+            "--kindle-email",
+            "reader@kindle.com",
+            "--dry-run",
+        ])
+        self.assertEqual(rc_mobi, 1)
+        self.assertEqual(res_mobi["status"], "error")
+        self.assertIn("deprecated", res_mobi["error"].lower())
+        self.assertIn(".epub", res_mobi["error"].lower())
+
+        txt = self.root / "notes.txt"
+        txt.write_text("plain text", encoding="utf-8")
+        rc_txt, res_txt, _ = self._run_cli([
+            "send-kindle",
+            str(txt),
+            "--kindle-email",
+            "reader@kindle.com",
+            "--dry-run",
+        ])
+        self.assertEqual(rc_txt, 1)
+        self.assertIn(".epub", res_txt["error"].lower())
+
+    def test_send_kindle_enforces_50mb_limit(self) -> None:
+        with mock.patch.object(to_epub, "KINDLE_MAX_EMAIL_BYTES", 100):
+            rc, result, _ = self._run_cli([
+                "send-kindle",
+                str(self.epub1),
+                "--kindle-email",
+                "reader@kindle.com",
+                "--dry-run",
+            ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(result["status"], "error")
+        self.assertIn("50 MB", result["error"])
+
+    def test_send_kindle_enforces_25_attachment_limit(self) -> None:
+        epubs = []
+        for idx in range(26):
+            p = self.root / f"book_{idx:02d}.epub"
+            p.write_bytes(self.epub1.read_bytes())
+            epubs.append(str(p))
+
+        rc, result, _ = self._run_cli([
+            "send-kindle",
+            *epubs,
+            "--kindle-email",
+            "reader@kindle.com",
+            "--dry-run",
+        ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(result["status"], "error")
+        self.assertIn("25", result["error"])
+
+    def test_send_kindle_missing_credentials_and_auth_error(self) -> None:
+        rc_host, res_host, _ = self._run_cli([
+            "send-kindle",
+            str(self.epub1),
+            "--kindle-email",
+            "reader@kindle.com",
+        ])
+        self.assertEqual(rc_host, 1)
+        self.assertIn("SMTP_HOST", res_host["error"])
+
+        rc_pass, res_pass, _ = self._run_cli([
+            "send-kindle",
+            str(self.epub1),
+            "--kindle-email",
+            "reader@kindle.com",
+            "--smtp-host",
+            "smtp.example.com",
+            "--smtp-user",
+            "mailer@example.com",
+        ])
+        self.assertEqual(rc_pass, 1)
+        self.assertIn("SMTP_PASSWORD", res_pass["error"])
+
+        mock_server = mock.MagicMock()
+        mock_server.login.side_effect = smtplib.SMTPAuthenticationError(535, b"Invalid credentials")
+        mock_smtp_cls = mock.MagicMock()
+        mock_smtp_cls.return_value.__enter__.return_value = mock_server
+
+        with mock.patch.object(to_epub.smtplib, "SMTP", mock_smtp_cls):
+            rc_auth, res_auth, _ = self._run_cli([
+                "send-kindle",
+                str(self.epub1),
+                "--kindle-email",
+                "reader@kindle.com",
+                "--smtp-host",
+                "smtp.gmail.com",
+                "--smtp-user",
+                "mailer@example.com",
+                "--smtp-password",
+                "wrong-pass",
+            ])
+        self.assertEqual(rc_auth, 1)
+        self.assertIn("App Password", res_auth["error"])
+
+    def test_convert_and_prepare_with_send_kindle_dry_run(self) -> None:
+        md_file = self.root / "story.md"
+        md_file.write_text("# Morning Dispatch\n\nA short article for Kindle.", encoding="utf-8")
+        out_dir = self.root / "out"
+
+        rc, conv_res, err = self._run_cli([
+            "convert",
+            str(md_file),
+            "--newspaper",
+            "--date",
+            "2026-12-25",
+            "--out",
+            str(out_dir),
+            "--send-kindle",
+            "--kindle-email",
+            "reader@kindle.com",
+            "--dry-run",
+        ])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(conv_res["converted"]), 1)
+        self.assertEqual(conv_res["kindle_delivery"]["status"], "dry_run")
+        self.assertEqual(conv_res["kindle_delivery"]["to"], "reader@kindle.com")
+        self.assertEqual(conv_res["kindle_delivery"]["attachment_count"], 1)
+
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text(json.dumps({
+            "items": [{
+                "kind": "content",
+                "title": "Evening Essay",
+                "format": "markdown",
+                "body": "Body text for prepare + send-kindle.",
+                "url": "https://example.com/evening-essay",
+            }]
+        }), encoding="utf-8")
+        rc_p, prep_res, err_p = self._run_cli([
+            "prepare",
+            "--manifest",
+            str(manifest_path),
+            "--state-file",
+            str(self.root / "sent.json"),
+            "--out-dir",
+            str(self.root / "prep_out"),
+            "--newspaper",
+            "--send-kindle",
+            "--kindle-email",
+            "reader@kindle.com",
+            "--dry-run",
+        ])
+        self.assertEqual(rc_p, 0, err_p)
+        self.assertEqual(prep_res["kindle_delivery"]["status"], "dry_run")
+        self.assertEqual(prep_res["kindle_delivery"]["attachment_count"], 1)
+
+
+class SetupKindleEmailSkillTests(unittest.TestCase):
+    def test_skill_frontmatter_and_required_guidance(self) -> None:
+        self.assertTrue(KINDLE_SKILL_MD.is_file(), f"Missing {KINDLE_SKILL_MD}")
+        text = KINDLE_SKILL_MD.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("---\n"), "SKILL.md must start with YAML frontmatter")
+        parts = text.split("---\n", 2)
+        self.assertGreaterEqual(len(parts), 3)
+        frontmatter = parts[1]
+        self.assertIn("name: setup-kindle-email", frontmatter)
+        self.assertIn("description:", frontmatter)
+
+        for required_phrase in (
+            "@kindle.com",
+            "Approved Personal Document E-mail List",
+            "Personal Document Archiving",
+            "48 hours",
+            "50 MB",
+            "25",
+            "--newspaper",
+            "send-kindle",
+            "--dry-run",
+            "skills/install-githubsync/scripts/to_epub.py",
+        ):
+            self.assertIn(required_phrase, text)
+
+    def test_wrapper_delegates_to_canonical_script_with_zero_drift(self) -> None:
+        self.assertTrue(KINDLE_WRAPPER_PATH.is_file(), f"Missing {KINDLE_WRAPPER_PATH}")
+        wrapper_src = KINDLE_WRAPPER_PATH.read_text(encoding="utf-8")
+        self.assertIn("install-githubsync", wrapper_src)
+        self.assertIn("runpy.run_path", wrapper_src)
+        self.assertNotIn("def build_epub", wrapper_src)
+        self.assertNotIn("def send_epubs_to_kindle", wrapper_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            epub = Path(td) / "sample.epub"
+            to_epub.build_epub(epub, "Sample", "<p>Hello Kindle.</p>")
+
+            for script in (SCRIPT_PATH, KINDLE_WRAPPER_PATH):
+                proc_help = subprocess.run(
+                    [sys.executable, str(script), "send-kindle", "--help"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc_help.returncode, 0, proc_help.stderr)
+                self.assertIn("--kindle-email", proc_help.stdout)
+                self.assertIn("--dry-run", proc_help.stdout)
+
+                proc_dry = subprocess.run(
+                    [
+                        sys.executable,
+                        str(script),
+                        "send-kindle",
+                        str(epub),
+                        "--kindle-email",
+                        "reader@kindle.com",
+                        "--dry-run",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc_dry.returncode, 0, proc_dry.stderr)
+                payload = json.loads(proc_dry.stdout)
+                self.assertEqual(payload["status"], "dry_run")
+                self.assertEqual(payload["to"], "reader@kindle.com")
+                self.assertEqual(payload["attachment_count"], 1)
 
 
 if __name__ == "__main__":

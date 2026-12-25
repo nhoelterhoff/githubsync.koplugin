@@ -4,6 +4,8 @@
 
 If a user pasted this repository URL and asked you to install or set up `githubsync.koplugin` on their e-reader, follow the step-by-step playbook in [`skills/install-githubsync/SKILL.md`](skills/install-githubsync/SKILL.md).
 
+If the user has a stock Kindle without KOReader and wants daily magazines or articles delivered via Amazon Send-to-Kindle email (`@kindle.com`), follow [`skills/setup-kindle-email/SKILL.md`](skills/setup-kindle-email/SKILL.md).
+
 ## 2. Developing & testing
 
 ### Commands

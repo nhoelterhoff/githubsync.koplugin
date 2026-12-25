@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-to_epub.py — Convert web articles, HTML, Markdown, or text into clean e-ink EPUB 3 files.
+to_epub.py — Convert web articles, HTML, Markdown, or text into clean e-ink EPUB 3 files
+and optionally deliver them to a Kindle via Send-to-Kindle email (SMTP).
 
 Subcommands:
-  convert  Directly convert one or more URLs or local files (.html/.htm/.md/.txt/.epub)
-           into clean EPUB 3 files in --out.
-  state    Inspect state JSON (default: ./sent.json) and print known IDs/URLs.
-  prepare  Deduplicate a manifest of candidate items (url, content, epub), fetch/extract
-           articles, convert to clean e-ink EPUB 3 files, or pass through existing EPUBs.
-  record   Atomically append newly delivered items to the state JSON file (idempotent).
+  convert      Directly convert one or more URLs or local files (.html/.htm/.md/.txt/.epub)
+               into clean EPUB 3 files in --out (optionally emailing via --send-kindle).
+  state        Inspect state JSON (default: ./sent.json) and print known IDs/URLs.
+  prepare      Deduplicate a manifest of candidate items (url, content, epub), fetch/extract
+               articles, convert to clean e-ink EPUB 3 files, or pass through existing EPUBs.
+  record       Atomically append newly delivered items to the state JSON file (idempotent).
+  send-kindle  Email one or more .epub files to a Send-to-Kindle address via SMTP.
 """
 
 from __future__ import annotations
@@ -20,12 +22,15 @@ import json
 import os
 import re
 import shutil
+import smtplib
+import ssl
 import sys
 import tempfile
 import textwrap
 import uuid
 import zipfile
 from datetime import datetime, timezone, tzinfo
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -60,6 +65,14 @@ except ImportError:
 DEFAULT_STATE_FILE = Path("sent.json")
 DEFAULT_OUT_DIR = Path("out")
 DEFAULT_PREPARED_FILE = DEFAULT_OUT_DIR / "prepared.json"
+
+KINDLE_MAX_EMAIL_BYTES = 50 * 1024 * 1024  # Amazon Send-to-Kindle 50 MB per-email limit
+KINDLE_MAX_ATTACHMENTS = 25  # Amazon Send-to-Kindle 25 attachments per-email limit
+DEFAULT_SMTP_PORT_STARTTLS = 587
+DEFAULT_SMTP_PORT_SSL = 465
+DEFAULT_SMTP_TIMEOUT = 30
+_EMAIL_RE = re.compile(r"^[^@\s\r\n]+@[^@\s\r\n]+\.[^@\s\r\n]+$")
+_LEGACY_KINDLE_EXTENSIONS = {".mobi", ".azw", ".azw3"}
 
 TRACKING_QUERY_KEYS = {
     "fbclid",
@@ -2065,6 +2078,285 @@ def validate_existing_epub(path: Path) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# Send-to-Kindle email delivery (stdlib smtplib + EmailMessage)
+# ---------------------------------------------------------------------------
+
+
+def _is_valid_email(value: str) -> bool:
+    if not value or "\r" in value or "\n" in value or "\x00" in value:
+        return False  # pragma: allowlist secret
+    return bool(_EMAIL_RE.match(value.strip()))
+
+
+def _env_bool(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _clean_attachment_filename(path: Path) -> str:
+    name = path.name.replace("\r", "").replace("\n", "").replace("\x00", "").strip()
+    return name or "document.epub"
+
+
+def _resolve_kindle_config(args: argparse.Namespace) -> dict[str, Any]:
+    kindle_email = (getattr(args, "kindle_email", "") or os.environ.get("KINDLE_EMAIL", "")).strip()
+    smtp_host = (getattr(args, "smtp_host", "") or os.environ.get("SMTP_HOST", "")).strip()
+    smtp_ssl = bool(getattr(args, "smtp_ssl", None)) or _env_bool("SMTP_SSL")
+
+    cli_port = getattr(args, "smtp_port", None)
+    if cli_port is not None:
+        smtp_port = int(cli_port)
+    elif os.environ.get("SMTP_PORT", "").strip():
+        raw_port = os.environ["SMTP_PORT"].strip()
+        try:
+            smtp_port = int(raw_port)
+        except ValueError as exc:
+            raise ValueError(f"Invalid SMTP_PORT value {raw_port!r}: must be an integer.") from exc
+    else:
+        smtp_port = DEFAULT_SMTP_PORT_SSL if smtp_ssl else DEFAULT_SMTP_PORT_STARTTLS
+
+    smtp_user = (getattr(args, "smtp_user", "") or os.environ.get("SMTP_USER", "")).strip()
+    cli_pass = getattr(args, "smtp_password", None)
+    smtp_password = cli_pass if (cli_pass is not None and cli_pass != "") else os.environ.get("SMTP_PASSWORD", "")
+    from_email = (getattr(args, "from_email", "") or os.environ.get("SMTP_FROM", "") or smtp_user).strip()
+    subject = (getattr(args, "subject", "") or "").strip()
+    body = getattr(args, "body", "") or ""
+    dry_run = bool(getattr(args, "dry_run", None))
+    smtp_timeout = int(getattr(args, "smtp_timeout", DEFAULT_SMTP_TIMEOUT) or DEFAULT_SMTP_TIMEOUT)
+
+    return {
+        "kindle_email": kindle_email,
+        "from_email": from_email,
+        "smtp_host": smtp_host,
+        "smtp_port": smtp_port,
+        "smtp_ssl": smtp_ssl,
+        "smtp_user": smtp_user,
+        "smtp_password": smtp_password,
+        "subject": subject,
+        "body": body,
+        "dry_run": dry_run,
+        "timeout": smtp_timeout,
+    }
+
+
+def validate_kindle_attachments(epub_paths: list[Path]) -> tuple[list[dict[str, Any]], int]:
+    """Validate attachments against Amazon Send-to-Kindle format, count, and size limits."""
+    if not epub_paths:
+        raise ValueError("At least one .epub file is required.")
+
+    if len(epub_paths) > KINDLE_MAX_ATTACHMENTS:
+        raise ValueError(
+            f"Too many attachments ({len(epub_paths)}): Amazon Send-to-Kindle allows at most "
+            f"{KINDLE_MAX_ATTACHMENTS} files per email. Split them across multiple emails."
+        )
+
+    attachments: list[dict[str, Any]] = []
+    total_bytes = 0
+
+    for path in epub_paths:
+        if not path.exists() or not path.is_file():
+            raise ValueError(f"Attachment not found: {path}")
+
+        ext = path.suffix.lower()
+        if ext in _LEGACY_KINDLE_EXTENSIONS:
+            raise ValueError(
+                f"Unsupported legacy Kindle format {path.name!r}: Amazon deprecated {ext} "
+                "for Send-to-Kindle email. Send an .epub file instead (Amazon converts EPUB natively)."
+            )
+        if ext != ".epub":
+            raise ValueError(
+                f"Unsupported attachment {path.name!r}: Send-to-Kindle requires .epub files."
+            )
+
+        err = validate_existing_epub(path)
+        if err:
+            raise ValueError(err)
+
+        size_bytes = path.stat().st_size
+        total_bytes += size_bytes
+        attachments.append({
+            "path": str(path),
+            "filename": _clean_attachment_filename(path),
+            "size_bytes": size_bytes,
+            "size_mb": round(size_bytes / (1024 * 1024), 3),
+            "mime_type": "application/epub+zip",
+        })
+
+    if total_bytes > KINDLE_MAX_EMAIL_BYTES:
+        mb = total_bytes / (1024 * 1024)
+        raise ValueError(
+            f"Total attachment size ({mb:.2f} MB) exceeds Amazon Send-to-Kindle's 50 MB per-email limit. "
+            "Send fewer files per email or reduce embedded image sizes."
+        )
+
+    return attachments, total_bytes
+
+
+def build_kindle_email_message(
+    kindle_email: str,
+    from_email: str,
+    epub_paths: list[Path],
+    *,
+    subject: str = "",
+    body: str = "",
+) -> EmailMessage:
+    """Build a MIME EmailMessage attaching one or more .epub files as application/epub+zip."""
+    resolved_subject = subject.strip()
+    if not resolved_subject:
+        if len(epub_paths) == 1:
+            resolved_subject = f"Kindle Delivery: {epub_paths[0].stem}"
+        else:
+            resolved_subject = f"Kindle Delivery ({len(epub_paths)} EPUBs)"
+
+    msg = EmailMessage()
+    msg["To"] = kindle_email
+    msg["From"] = from_email
+    msg["Subject"] = resolved_subject
+    msg.set_content(body or "Delivered via to_epub.py.")
+
+    for path in epub_paths:
+        msg.add_attachment(
+            path.read_bytes(),
+            maintype="application",
+            subtype="epub+zip",
+            filename=_clean_attachment_filename(path),
+        )
+    return msg
+
+
+def send_epubs_to_kindle(
+    epub_paths: list[Path],
+    *,
+    kindle_email: str,
+    from_email: str = "",
+    smtp_host: str = "",
+    smtp_port: int | None = None,
+    smtp_ssl: bool = False,  # pragma: allowlist secret
+    smtp_user: str = "",
+    smtp_password: str = "",
+    subject: str = "",
+    body: str = "",
+    dry_run: bool = False,  # pragma: allowlist secret
+    timeout: int = DEFAULT_SMTP_TIMEOUT,
+) -> dict[str, Any]:
+    """Validate and email one or more .epub files to a Send-to-Kindle address via SMTP."""
+    target = kindle_email.strip()
+    if not target:
+        raise ValueError(
+            "Missing Kindle email address. Pass --kindle-email <name>@kindle.com or set KINDLE_EMAIL."
+        )
+    if not _is_valid_email(target):
+        raise ValueError(f"Invalid Kindle email address: {target!r}")
+
+    warnings: list[str] = []
+    if not target.lower().endswith("@kindle.com"):
+        warnings.append(
+            f"Recipient {target!r} does not end with '@kindle.com'. Verify that this address "
+            "forwards to your Kindle or double-check your Send-to-Kindle email in Amazon settings."
+        )
+
+    resolved_from = (from_email or smtp_user).strip()
+    if resolved_from and not _is_valid_email(resolved_from):
+        raise ValueError(f"Invalid sender email address: {resolved_from!r}")
+
+    attachments, total_bytes = validate_kindle_attachments(epub_paths)
+
+    resolved_port = (
+        int(smtp_port)
+        if smtp_port is not None
+        else (DEFAULT_SMTP_PORT_SSL if smtp_ssl else DEFAULT_SMTP_PORT_STARTTLS)
+    )
+    resolved_subject = subject.strip() or (
+        f"Kindle Delivery: {epub_paths[0].stem}"
+        if len(epub_paths) == 1
+        else f"Kindle Delivery ({len(epub_paths)} EPUBs)"
+    )
+
+    result: dict[str, Any] = {
+        "status": "dry_run" if dry_run else "sent",
+        "dry_run": dry_run,
+        "to": target,
+        "from": resolved_from,
+        "subject": resolved_subject,
+        "smtp_host": smtp_host.strip(),
+        "smtp_port": resolved_port,
+        "smtp_ssl": bool(smtp_ssl),
+        "attachments": attachments,
+        "attachment_count": len(attachments),
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024 * 1024), 3),
+        "warnings": warnings,
+    }
+
+    if dry_run:
+        return result
+
+    host = smtp_host.strip()
+    if not host:
+        raise ValueError(
+            "Missing SMTP host. Pass --smtp-host or set SMTP_HOST (for example smtp.gmail.com)."
+        )
+    if not resolved_from:
+        raise ValueError(
+            "Missing sender email. Pass --from-email / --smtp-user or set SMTP_FROM / SMTP_USER. "
+            "Ensure this exact address is listed in Amazon's Approved Personal Document E-mail List."
+        )
+    if not smtp_user.strip():
+        raise ValueError(
+            "Missing SMTP username. Pass --smtp-user or set SMTP_USER in your environment."
+        )
+    if not smtp_password:
+        raise ValueError(
+            "Missing SMTP password. Set SMTP_PASSWORD in your environment (never hardcode passwords "
+            "in files) or pass --smtp-password."
+        )
+
+    msg = build_kindle_email_message(
+        target,
+        resolved_from,
+        epub_paths,
+        subject=resolved_subject,
+        body=body,
+    )
+
+    ssl_ctx = ssl.create_default_context()
+    try:
+        if smtp_ssl:
+            with smtplib.SMTP_SSL(host, resolved_port, timeout=timeout, context=ssl_ctx) as server:
+                server.login(smtp_user.strip(), smtp_password)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(host, resolved_port, timeout=timeout) as server:
+                server.ehlo()
+                server.starttls(context=ssl_ctx)
+                server.ehlo()
+                server.login(smtp_user.strip(), smtp_password)
+                server.send_message(msg)
+    except smtplib.SMTPAuthenticationError as exc:
+        raise RuntimeError(
+            f"SMTP authentication failed for {smtp_user.strip()!r} on {host}:{resolved_port}. "
+            "Check SMTP_USER and SMTP_PASSWORD — Gmail, iCloud, and Outlook require an App Password "
+            f"when 2FA is enabled. ({exc})"
+        ) from exc
+    except smtplib.SMTPSenderRefused as exc:
+        raise RuntimeError(
+            f"SMTP server rejected sender {resolved_from!r}: {exc}. Verify SMTP_FROM matches your "
+            "authenticated SMTP account and is listed in Amazon's Approved Personal Document E-mail List."
+        ) from exc
+    except smtplib.SMTPRecipientsRefused as exc:
+        raise RuntimeError(
+            f"SMTP server rejected recipient {target!r}: {exc}. Double-check your Send-to-Kindle "
+            "email address in Amazon Manage Your Content and Devices."
+        ) from exc
+    except (smtplib.SMTPException, OSError) as exc:
+        raise RuntimeError(
+            f"Failed to send email via {host}:{resolved_port}: {exc}. Check SMTP host/port/TLS "
+            f"settings and confirm {resolved_from!r} is on Amazon's Approved Personal Document E-mail List."
+        ) from exc
+
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Subcommand handlers
 # ---------------------------------------------------------------------------
 
@@ -2443,8 +2735,27 @@ def cmd_convert(args: argparse.Namespace) -> int:
             "stories": [a["title"] for a in newspaper_articles],
         })
 
-    print(json.dumps({"converted": converted, "errors": errors}, ensure_ascii=False))
-    return 0 if not errors else 1
+    output: dict[str, Any] = {"converted": converted, "errors": errors}
+    rc = 0 if not errors else 1
+
+    if getattr(args, "send_kindle", None):
+        epub_paths = [Path(e["epub_path"]) for e in converted if e.get("epub_path")]
+        if epub_paths:
+            try:
+                cfg = _resolve_kindle_config(args)
+                delivery = send_epubs_to_kindle(epub_paths, **cfg)
+                for warning in delivery.get("warnings", []):
+                    print(f"Warning: {warning}", file=sys.stderr)
+                output["kindle_delivery"] = delivery
+            except (ValueError, RuntimeError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                output["kindle_delivery"] = {"status": "error", "error": str(exc)}
+                rc = 1
+        else:
+            output["kindle_delivery"] = {"status": "skipped", "reason": "No EPUBs generated to send"}
+
+    print(json.dumps(output, ensure_ascii=False))  # pragma: allowlist secret
+    return rc
 
 
 def cmd_state(args: argparse.Namespace) -> int:
@@ -2683,15 +2994,33 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     prepared_path = out_dir / "prepared.json"
     atomic_write_json(prepared_path, {"items": record_items})
 
-    summary = {
+    summary: dict[str, Any] = {
         "ready": ready,
         "skipped_duplicate": skipped_duplicate,
         "skipped_unreadable": skipped_unreadable,
         "errors": errors,
         "prepared_file": str(prepared_path),
     }
+    rc = 0
+
+    if getattr(args, "send_kindle", None):
+        epub_paths = [Path(e["epub_path"]) for e in ready if e.get("epub_path")]
+        if epub_paths:
+            try:
+                cfg = _resolve_kindle_config(args)
+                delivery = send_epubs_to_kindle(epub_paths, **cfg)
+                for warning in delivery.get("warnings", []):
+                    print(f"Warning: {warning}", file=sys.stderr)
+                summary["kindle_delivery"] = delivery
+            except (ValueError, RuntimeError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                summary["kindle_delivery"] = {"status": "error", "error": str(exc)}
+                rc = 1
+        else:
+            summary["kindle_delivery"] = {"status": "skipped", "reason": "No new EPUBs ready to send"}
+
     print(json.dumps(summary, ensure_ascii=False))
-    return 0
+    return rc
 
 
 def cmd_record(args: argparse.Namespace) -> int:
@@ -2756,10 +3085,108 @@ def cmd_record(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_send_kindle(args: argparse.Namespace) -> int:
+    epub_paths = [Path(p) for p in args.epubs]
+    try:
+        cfg = _resolve_kindle_config(args)
+        result = send_epubs_to_kindle(epub_paths, **cfg)
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False))  # pragma: allowlist secret
+        return 1
+
+    for warning in result.get("warnings", []):
+        print(f"Warning: {warning}", file=sys.stderr)
+    print(json.dumps(result, ensure_ascii=False))  # pragma: allowlist secret
+    return 0
+
+
+def _add_kindle_args(
+    parser: argparse.ArgumentParser,
+    *,
+    include_send_flag: bool,
+    allow_timeout_alias: bool = False,  # pragma: allowlist secret
+) -> None:
+    if include_send_flag:
+        parser.add_argument(
+            "--send-kindle",
+            action="store_true",
+            help="Email the generated .epub file(s) to --kindle-email (or KINDLE_EMAIL) via SMTP",
+        )
+    parser.add_argument(
+        "--kindle-email",
+        default="",
+        help="Destination Send-to-Kindle email (or set KINDLE_EMAIL env var)",
+    )
+    parser.add_argument(
+        "--from-email",
+        default="",
+        help="Approved sender From: address (or set SMTP_FROM; defaults to SMTP_USER)",
+    )
+    parser.add_argument(
+        "--smtp-host",
+        default="",
+        help="SMTP server hostname (or set SMTP_HOST, e.g. smtp.gmail.com)",
+    )
+    parser.add_argument(
+        "--smtp-port",
+        type=int,
+        default=None,
+        help="SMTP server port (or set SMTP_PORT; defaults to 587 for STARTTLS or 465 with --smtp-ssl)",
+    )
+    parser.add_argument(
+        "--smtp-ssl",
+        action="store_true",
+        help="Use implicit TLS (SMTP_SSL, typically port 465) instead of STARTTLS (or set SMTP_SSL=1)",
+    )
+    parser.add_argument(
+        "--smtp-user",
+        default="",
+        help="SMTP login username (or set SMTP_USER env var)",
+    )
+    parser.add_argument(
+        "--smtp-password",
+        default="",
+        help="SMTP login password / App Password (prefer SMTP_PASSWORD env var; never hardcode in files)",
+    )
+    parser.add_argument(
+        "--subject",
+        default="",
+        help="Optional email subject line",
+    )
+    parser.add_argument(
+        "--body",
+        default="",
+        help="Optional plain-text email body",
+    )
+    if allow_timeout_alias:
+        parser.add_argument(
+            "--smtp-timeout",
+            "--timeout",
+            dest="smtp_timeout",
+            type=int,
+            default=DEFAULT_SMTP_TIMEOUT,
+            help=f"SMTP connection timeout in seconds (default: {DEFAULT_SMTP_TIMEOUT})",
+        )
+    else:
+        parser.add_argument(
+            "--smtp-timeout",
+            dest="smtp_timeout",
+            type=int,
+            default=DEFAULT_SMTP_TIMEOUT,
+            help=f"SMTP connection timeout in seconds (default: {DEFAULT_SMTP_TIMEOUT})",
+        )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate attachments and print what would be emailed without connecting to SMTP",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="to_epub.py",
-        description="Convert web articles, HTML, Markdown, or text into clean e-ink EPUB 3 files.",
+        description="Convert web articles, HTML, Markdown, or text into clean e-ink EPUB 3 files and optionally deliver them to Kindle.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -2816,6 +3243,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Overwrite existing EPUB with the same filename instead of adding a numeric suffix",
     )
+    _add_kindle_args(p_conv, include_send_flag=True)
     p_conv.set_defaults(func=cmd_convert)
 
     p_state = sub.add_parser("state", help="Print known IDs and URLs from the state JSON file")
@@ -2865,6 +3293,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--language", default="en", help="EPUB language tag (default: en)")
     p_prep.add_argument("--min-words", type=int, default=250, help="Minimum words for url articles (default: 250)")
     p_prep.add_argument("--timeout", type=int, default=25, help="HTTP timeout in seconds (default: 25)")
+    _add_kindle_args(p_prep, include_send_flag=True)
     p_prep.set_defaults(func=cmd_prepare)
 
     p_rec = sub.add_parser("record", help="Record delivered items in the state JSON file (idempotent)")
@@ -2888,6 +3317,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional IANA timezone name for timestamps (e.g. UTC, America/New_York); defaults to local system timezone",
     )
     p_rec.set_defaults(func=cmd_record)
+
+    p_send = sub.add_parser(
+        "send-kindle",
+        help="Email one or more .epub files to a Send-to-Kindle address via SMTP",
+    )
+    p_send.add_argument(
+        "epubs",
+        nargs="+",
+        metavar="EPUB_FILE",
+        help="One or more .epub files to attach and email to Kindle",
+    )
+    _add_kindle_args(p_send, include_send_flag=False, allow_timeout_alias=True)  # pragma: allowlist secret
+    p_send.set_defaults(func=cmd_send_kindle)
 
     return parser
 
