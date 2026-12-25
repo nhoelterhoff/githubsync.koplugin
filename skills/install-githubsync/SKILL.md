@@ -108,7 +108,7 @@ If the e-reader is not connected yet, give the user the exact target paths for t
    }
    ```
 
-   When the user signs in via **Tools → GitHub Sync → Sign in with GitHub** on the e-reader, the OAuth token is saved to `githubsync_auth.json` and immediately merged with these prefilled `owner`/`repo` and preferences (no need to pick the repo again on e-ink, though they can still switch anytime via **Select repository**).
+   When the user signs in via **Tools → GitHub Sync → Sign in with GitHub** on the e-reader, the OAuth token is saved to `githubsync_auth.json` and immediately merged with these prefilled `owner`/`repo` and preferences (no need to pick the repo again on e-ink, though they can still switch anytime via **Settings → Account & repository → Select repository**).
 
    *(You can also skip `githubsync_config.lua` completely for a pure zero-USB-config setup — the user will simply pick their repository on the e-reader right after signing in.)*
 
@@ -144,7 +144,7 @@ If the e-reader is not connected yet, give the user the exact target paths for t
    - Scan the QR code (or visit `github.com/login/device` on a phone/computer) and enter the shown code.
    - Authorize the GitHub App.
    - If `owner`/`repo` were prefilled in `githubsync_config.lua`, the plugin uses them immediately; otherwise pick `<owner>/<repo>` in the on-device repository picker.
-5. Run **Tools → GitHub Sync → Test connection** to confirm access.
+5. Run **Tools → GitHub Sync → Settings → Diagnostics → Test connection** to confirm access.
 6. Run **Tools → GitHub Sync → Sync now** to verify the first sync.
 7. Tell the user where synced EPUBs land and when auto-sync runs:
    - **Default download folder:** `documents/Daily` on Kindle (`/mnt/us/documents/Daily`), `Daily` on Kobo, `Books/Daily` on PocketBook and Android. Change it via **Tools → GitHub Sync → Settings → Set download folder**.
@@ -263,4 +263,4 @@ Share these optional enhancements with the user once syncing works:
 | No repositories shown in **Select repository** | GitHub App not installed on the reading repo | Open [https://github.com/apps/koreader-github-sync](https://github.com/apps/koreader-github-sync) → **Install** → **Only select repositories** → `<owner>/<repo>`, then retry **Select repository**. |
 | `404 Not Found` on a private repo | GitHub App is not installed on `<owner>/<repo>` yet (Device Flow), PAT lacks access, or `owner`/`repo` has a typo | For Device Flow, install the app on `<owner>/<repo>` at [https://github.com/apps/koreader-github-sync](https://github.com/apps/koreader-github-sync) (**Only select repositories**). For PAT, verify the token has **Contents: Read and write** on `<owner>/<repo>`. |
 | `403 Forbidden` when uploading highlights or archiving | Token only has read-only access | Ensure the GitHub App or fine-grained PAT has **Contents: Read and write**. |
-| Config changes not picked up | KOReader cached the old config | Run **Tools → GitHub Sync → Settings → Reload config file** or restart KOReader. |
+| Config changes not picked up | KOReader cached the old config | Run **Tools → GitHub Sync → Settings → Diagnostics → Reload config file** or restart KOReader. |

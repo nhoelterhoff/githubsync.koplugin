@@ -106,16 +106,15 @@ To keep a finished book on the reader, set `archive_on_read = false` or turn off
 
 ## Menu
 
-**Tools → GitHub Sync**
+**Tools → GitHub Sync** (pinned to the top of Page 1 of the **Tools** menu)
 
-- **Sync now** — manual sync with live progress, then a summary with any errors; refreshes the File Browser
-- **Test connection** — checks the token and repository
-- **Sign in with GitHub** — starts GitHub App Device Flow (shows code + scannable QR code, polls in the background, and opens the repository picker if no repo is configured yet)
-- **Select repository** — switch your synced GitHub repository right on the e-reader
-- **Sign out** — clears `githubsync_auth.json` when signed in via Device Flow
-- **Settings** — auto-sync, auto-update plugin, archive finished books, mirror-delete, highlight backup, stats backup, download folder, reload config
-- **Check for plugin update (vX.Y.Z)** — shows the installed version, manually checks GitHub for a newer one with live progress, and prompts to restart KOReader after updating
-- **Last sync status** — timestamp, result, repository, auth mode, installed plugin commit, and last error
+- **Sync now** *(shown once signed in & configured)* — manual sync with an e-ink progress bar, then a summary with any errors; refreshes the File Browser
+- **Sign in with GitHub** *(shown before setup)* — starts GitHub App Device Flow (shows code + scannable QR code, polls in the background, and opens the repository picker if no repo is configured yet)
+- **Check for plugin update (vX.Y.Z)** — shows the installed version, manually checks GitHub for a newer one with an e-ink progress bar, and prompts to restart KOReader after updating
+- **Settings**
+  - **Account & repository** — **Sign in with GitHub**, **Select repository** (switch your synced GitHub repository right on the e-reader), and **Sign out** (clears `githubsync_auth.json`)
+  - **Sync & folder settings** — auto-sync, auto-update plugin, archive finished books, mirror-delete, highlight backup, stats backup, set/reset download folder
+  - **Diagnostics** — **Test connection** (checks the token and repository), **Last sync status** (timestamp, result, repository, auth mode, installed plugin version, and last error), and **Reload config file**
 
 Automatic sync runs on Wi-Fi connect, resume, and book close, at most once per `min_sync_interval_sec` (default 1800). If the device is offline, automatic sync skips quietly and waits for Wi-Fi. It does not open the "Connecting to Wi-Fi" dialog.
 
@@ -243,10 +242,10 @@ The zip is written to `dist/githubsync.koplugin.zip` with `githubsync.koplugin/`
 ## Troubleshooting
 
 - **Plugin missing from the menu.** Confirm the folder is named `githubsync.koplugin` and contains `_meta.lua`. Restart KOReader fully.
-- **Not configured.** The token, owner, or repo is still the example placeholder. Edit `githubsync_config.lua` on a computer and use **Reload config file**.
-- **Test connection fails (especially HTTP 404 on a private repo).** For Device Flow, make sure the GitHub App is installed on `<owner>/<repo>` at [https://github.com/apps/koreader-github-sync](https://github.com/apps/koreader-github-sync) (**Only select repositories** → `<owner>/<repo>`), or pick an accessible repo via **Select repository**. For a fine-grained PAT, check the token, repository name, and that it includes `<owner>/<repo>` with **Contents: Read and write**.
+- **Not configured.** The token, owner, or repo is still the example placeholder. Edit `githubsync_config.lua` on a computer and use **Settings → Diagnostics → Reload config file**.
+- **Test connection fails (especially HTTP 404 on a private repo).** For Device Flow, make sure the GitHub App is installed on `<owner>/<repo>` at [https://github.com/apps/koreader-github-sync](https://github.com/apps/koreader-github-sync) (**Only select repositories** → `<owner>/<repo>`), or pick an accessible repo via **Settings → Account & repository → Select repository**. For a fine-grained PAT, check the token, repository name, and that it includes `<owner>/<repo>` with **Contents: Read and write**.
 - **Books do not download.** Confirm the files are `.epub` and live under `epubs_path` on the configured branch.
-- **A finished book is still on the device.** Open the book once so KOReader writes `percent_finished` or mark it complete. Then sync again. Check **Last sync status** for an archive error.
+- **A finished book is still on the device.** Open the book once so KOReader writes `percent_finished` or mark it complete. Then sync again. Check **Settings → Diagnostics → Last sync status** for an archive error.
 - **A book vanished locally.** If it left `epubs/` on GitHub, `mirror_delete` removes the local copy after backing up highlights. Look in `archive/`, `highlights/`, and `metadata/`.
 - **Stats were skipped.** `statistics.sqlite3` is uploaded only when it exists and is under GitHub's 100 MB file limit.
 

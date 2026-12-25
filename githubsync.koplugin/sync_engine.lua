@@ -133,7 +133,8 @@ function SyncEngine.format_repo_error(cfg, err)
             "Repository %s not found (HTTP 404).\n\n"
                 .. "Either it does not exist, or the GitHub Sync app is not installed on it yet. "
                 .. "Install the app on %s at %s (Only select repositories), "
-                .. "or pick an accessible repo via Tools -> GitHub Sync -> Select repository.",
+                .. "or pick an accessible repo via "
+                .. "Tools -> GitHub Sync -> Settings -> Account & repository -> Select repository.",
             repo_label,
             repo_label,
             install_url
