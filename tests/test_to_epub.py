@@ -413,5 +413,303 @@ class DependencyHintTests(unittest.TestCase):
         self.assertIn("state", proc.stdout)
 
 
+class CoverAndNewspaperTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.out_dir = self.root / "epubs"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, dict]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = to_epub.main(argv)
+        return rc, json.loads(buf.getvalue())
+
+    def test_single_article_generates_monochrome_cover_and_ncx(self) -> None:
+        md_file = self.root / "essay.md"
+        body_words = " ".join(["reading"] * 460)  # ~2 min read
+        md_file.write_text(
+            f"""---
+title: Quiet Interfaces for E-Ink
+author: Ada Lovelace
+source: The Analytical Review
+date: 2026-12-25
+---
+
+{body_words}
+""",
+            encoding="utf-8",
+        )
+
+        rc, result = self._run_cli(["convert", str(md_file), "--out", str(self.out_dir)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["errors"], [])
+        epub_path = Path(result["converted"][0]["epub_path"])
+        content_xhtml = assert_valid_epub3(self, epub_path, "Quiet Interfaces for E-Ink")
+
+        self.assertIn("2 min read", content_xhtml)
+        self.assertIn("story-header", content_xhtml)
+
+        with zipfile.ZipFile(epub_path, "r") as zf:
+            names = set(zf.namelist())
+            self.assertIn("OEBPS/cover.xhtml", names)
+            self.assertIn("OEBPS/toc.ncx", names)
+            self.assertTrue(
+                "OEBPS/cover.svg" in names or "OEBPS/cover.png" in names,
+                f"Expected cover.svg or cover.png in {names}",
+            )
+            ET.fromstring(zf.read("OEBPS/cover.xhtml"))
+            ncx = ET.fromstring(zf.read("OEBPS/toc.ncx"))
+            nav_points = ncx.findall(".//{http://www.daisy.org/z3986/2005/ncx/}navPoint")
+            self.assertEqual(len(nav_points), 1)
+
+            opf_text = zf.read("OEBPS/content.opf").decode("utf-8")
+            self.assertIn('properties="cover-image"', opf_text)
+            self.assertIn('name="cover" content="cover-image"', opf_text)
+            self.assertIn('toc="ncx"', opf_text)
+
+            css_text = zf.read("OEBPS/style.css").decode("utf-8")
+            self.assertIn("max-width: 100%", css_text)
+            self.assertIn(".masthead", css_text)
+
+        # Pure-Python SVG generator always works without Pillow and contains all card fields.
+        svg = to_epub.generate_article_cover_svg(
+            "Quiet Interfaces for E-Ink",
+            source="The Analytical Review",
+            author="Ada Lovelace",
+            date="2026-12-25",
+            word_count=2760,
+        )
+        ET.fromstring(svg.encode("utf-8"))
+        self.assertIn("THE ANALYTICAL REVIEW", svg)
+        self.assertIn("Quiet Interfaces", svg)
+        self.assertIn("DEC 25, 2026", svg)
+        self.assertIn("12 MIN READ", svg)
+        self.assertIn("By Ada Lovelace", svg)
+
+    def test_single_article_no_cover_flag_omits_cover_files(self) -> None:
+        txt_file = self.root / "short.txt"
+        txt_file.write_text("Just a short note without a cover.", encoding="utf-8")
+
+        rc, result = self._run_cli(["convert", str(txt_file), "--out", str(self.out_dir), "--no-cover"])
+        self.assertEqual(rc, 0)
+        epub_path = Path(result["converted"][0]["epub_path"])
+        assert_valid_epub3(self, epub_path, "short")
+
+        with zipfile.ZipFile(epub_path, "r") as zf:
+            names = set(zf.namelist())
+            self.assertNotIn("OEBPS/cover.xhtml", names)
+            self.assertNotIn("OEBPS/cover.svg", names)
+            self.assertNotIn("OEBPS/cover.png", names)
+            self.assertIn("OEBPS/toc.ncx", names)
+
+    def test_convert_newspaper_daily_edition_from_multiple_files(self) -> None:
+        s1 = self.root / "story1.md"
+        s1.write_text(
+            "---\ntitle: The Future of Paper Screens\nauthor: Alan Turing\nsource: E-Ink Times\n---\n\n"
+            + (" ".join(["epaper"] * 460)),
+            encoding="utf-8",
+        )
+        s2 = self.root / "story2.html"
+        s2.write_text(
+            """<!DOCTYPE html><html><head>
+            <meta property="og:title" content="Slow Reading in a Fast World"/>
+            <meta property="og:site_name" content="Calm Quarterly"/>
+            <meta name="author" content="Grace Hopper"/>
+            </head><body><article><p>"""
+            + (" ".join(["focus"] * 690))
+            + "</p></article></body></html>",
+            encoding="utf-8",
+        )
+        s3 = self.root / "story3.txt"
+        s3.write_text("A brief dispatch from the morning desk.\n\nSecond paragraph.", encoding="utf-8")
+
+        rc, result = self._run_cli([
+            "convert",
+            str(s1),
+            str(s2),
+            str(s3),
+            "--newspaper",
+            "--date",
+            "2026-12-25",
+            "--out",
+            str(self.out_dir),
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(len(result["converted"]), 1)
+
+        bundle = result["converted"][0]
+        self.assertEqual(bundle["kind"], "newspaper")
+        self.assertEqual(bundle["story_count"], 3)
+        self.assertEqual(bundle["date"], "2026-12-25")
+        epub_path = Path(bundle["epub_path"])
+        self.assertTrue(epub_path.exists())
+
+        with zipfile.ZipFile(epub_path, "r") as zf:
+            self.assertIsNone(zf.testzip())
+            first = zf.infolist()[0]
+            self.assertEqual(first.filename, "mimetype")
+            self.assertEqual(first.compress_type, zipfile.ZIP_STORED)
+
+            names = set(zf.namelist())
+            for req in (
+                "META-INF/container.xml",
+                "OEBPS/content.opf",
+                "OEBPS/nav.xhtml",
+                "OEBPS/toc.ncx",
+                "OEBPS/style.css",
+                "OEBPS/cover.xhtml",
+                "OEBPS/frontpage.xhtml",
+                "OEBPS/story_01.xhtml",
+                "OEBPS/story_02.xhtml",
+                "OEBPS/story_03.xhtml",
+            ):
+                self.assertIn(req, names)
+
+            # Parse every XML/XHTML document in the bundle.
+            opf = ET.fromstring(zf.read("OEBPS/content.opf"))
+            self.assertEqual(opf.attrib.get("version"), "3.0")
+            dc_title = opf.find(".//{http://purl.org/dc/elements/1.1/}title")
+            self.assertIsNotNone(dc_title)
+            self.assertEqual(dc_title.text, "The Daily Edition — 2026-12-25")
+
+            # Verify NCX has Front Page + all 3 stories for KOReader chapter ticks.
+            ncx = ET.fromstring(zf.read("OEBPS/toc.ncx"))
+            nav_points = ncx.findall(".//{http://www.daisy.org/z3986/2005/ncx/}navPoint")
+            self.assertEqual(len(nav_points), 4)
+            ncx_srcs = [
+                np.find("{http://www.daisy.org/z3986/2005/ncx/}content").attrib["src"]
+                for np in nav_points
+            ]
+            self.assertEqual(
+                ncx_srcs,
+                ["frontpage.xhtml", "story_01.xhtml", "story_02.xhtml", "story_03.xhtml"],
+            )
+
+            # Verify EPUB 3 nav.xhtml lists Front Page + all 3 stories.
+            nav_text = zf.read("OEBPS/nav.xhtml").decode("utf-8")
+            ET.fromstring(nav_text.encode("utf-8"))
+            self.assertIn('href="story_01.xhtml"', nav_text)
+            self.assertIn('href="story_02.xhtml"', nav_text)
+            self.assertIn('href="story_03.xhtml"', nav_text)
+            self.assertIn("The Future of Paper Screens", nav_text)
+            self.assertIn("Slow Reading in a Fast World", nav_text)
+
+            # Verify front page and per-story section headers & reading-time badges.
+            front_text = zf.read("OEBPS/frontpage.xhtml").decode("utf-8")
+            ET.fromstring(front_text.encode("utf-8"))
+            self.assertIn("Friday, December 25, 2026", front_text)
+            self.assertIn("3 stories", front_text)
+            self.assertIn('href="story_01.xhtml"', front_text)
+
+            story1_text = zf.read("OEBPS/story_01.xhtml").decode("utf-8")
+            ET.fromstring(story1_text.encode("utf-8"))
+            self.assertIn("Story 1 of 3", story1_text)
+            self.assertIn("E-Ink Times", story1_text)
+            self.assertIn("2 min read", story1_text)
+
+            story2_text = zf.read("OEBPS/story_02.xhtml").decode("utf-8")
+            ET.fromstring(story2_text.encode("utf-8"))
+            self.assertIn("Story 2 of 3", story2_text)
+            self.assertIn("3 min read", story2_text)
+
+        # Verify pure-Python newspaper cover SVG directly.
+        svg = to_epub.generate_newspaper_cover_svg(
+            "The Daily Edition",
+            [
+                {"title": "The Future of Paper Screens", "source": "E-Ink Times", "author": "Alan Turing", "word_count": 920},
+                {"title": "Slow Reading in a Fast World", "source": "Calm Quarterly", "word_count": 690},
+            ],
+            date="2026-12-25",
+        )
+        ET.fromstring(svg.encode("utf-8"))
+        self.assertIn("THE DAILY EDITION", svg)
+        self.assertIn("FRIDAY, DECEMBER 25, 2026", svg)
+        self.assertIn("2 STORIES", svg)
+        self.assertIn("IN THIS EDITION", svg)
+        self.assertIn("The Future of Paper Screens", svg)
+        self.assertIn("Slow Reading in a Fast World", svg)
+
+    def test_prepare_newspaper_and_record_deduplication(self) -> None:
+        state_file = self.root / "sent.json"
+        manifest_path = self.root / "daily.json"
+        manifest = {
+            "items": [
+                {
+                    "kind": "content",
+                    "title": "Morning Brief",
+                    "format": "markdown",
+                    "body": "First story body for the morning edition.",
+                    "source": "Morning Desk",
+                    "url": "https://example.com/brief",
+                    "bookmark_id": "bm-1",
+                },
+                {
+                    "kind": "content",
+                    "title": "Deep Dive",
+                    "format": "text",
+                    "body": "Second story body with thoughtful analysis.",
+                    "source": "Longform Weekly",
+                    "url": "https://example.com/deep-dive",
+                    "bookmark_id": "bm-2",
+                },
+            ]
+        }
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        rc, prep1 = self._run_cli([
+            "prepare",
+            "--manifest",
+            str(manifest_path),
+            "--state-file",
+            str(state_file),
+            "--out-dir",
+            str(self.out_dir),
+            "--newspaper",
+            "--title",
+            "Morning Dispatch",
+            "--date",
+            "2026-12-25",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(prep1["errors"], [])
+        self.assertEqual(len(prep1["ready"]), 1)
+        self.assertEqual(prep1["ready"][0]["kind"], "newspaper")
+        self.assertEqual(prep1["ready"][0]["story_count"], 2)
+        self.assertTrue(Path(prep1["ready"][0]["epub_path"]).exists())
+
+        # Record marks both individual stories as delivered.
+        rc, rec = self._run_cli([
+            "record",
+            "--prepared",
+            prep1["prepared_file"],
+            "--state-file",
+            str(state_file),
+            "--tz",
+            "UTC",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(rec["added"], 2)
+
+        # Re-running prepare skips both stories as duplicates and produces no empty bundle.
+        rc, prep2 = self._run_cli([
+            "prepare",
+            "--manifest",
+            str(manifest_path),
+            "--state-file",
+            str(state_file),
+            "--out-dir",
+            str(self.out_dir),
+            "--newspaper",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(prep2["ready"], [])
+        self.assertEqual(len(prep2["skipped_duplicate"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

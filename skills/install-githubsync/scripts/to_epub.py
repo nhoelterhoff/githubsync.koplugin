@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import argparse
 import html
+import io
 import json
 import os
 import re
 import shutil
 import sys
 import tempfile
+import textwrap
 import uuid
 import zipfile
 from datetime import datetime, timezone, tzinfo
@@ -29,6 +31,13 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    Image = None  # type: ignore[assignment]
+    ImageDraw = None  # type: ignore[assignment]
+    ImageFont = None  # type: ignore[assignment]
 
 _MISSING_DEPS: list[str] = []
 
@@ -81,57 +90,146 @@ USER_AGENT = (
 EPUB_CSS = """\
 @charset "utf-8";
 body {
-  font-family: Georgia, "Palatino Linotype", Palatino, "Book Antiqua", serif;
-  line-height: 1.55;
+  font-family: Georgia, "Palatino Linotype", Palatino, "Book Antiqua", "Liberation Serif", serif;
+  line-height: 1.58;
   margin: 0;
   padding: 0;
   color: #111;
 }
 h1, h2, h3, h4, h5, h6 {
-  font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
-  line-height: 1.25;
+  font-family: Georgia, "Palatino Linotype", Palatino, "Liberation Serif", serif;
+  font-weight: bold;
+  line-height: 1.22;
   margin-top: 1.35em;
   margin-bottom: 0.45em;
   page-break-after: avoid;
 }
 h1 {
-  font-size: 1.55em;
+  font-size: 1.65em;
   margin-top: 0;
   margin-bottom: 0.35em;
 }
-h2 { font-size: 1.25em; }
-h3 { font-size: 1.1em; }
+h2 {
+  font-size: 1.28em;
+  border-bottom: 1px solid #888;
+  padding-bottom: 0.15em;
+}
+h3 {
+  font-size: 1.1em;
+}
+.story-header {
+  margin: 0 0 1.35em 0;
+  padding-bottom: 0.85em;
+  border-bottom: 2px solid #111;
+}
+.story-kicker {
+  font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  font-size: 0.76em;
+  font-weight: bold;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #333;
+  margin: 0 0 0.45em 0;
+}
 .meta {
   font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
-  font-size: 0.85em;
-  color: #444;
-  margin: 0 0 1.25em 0;
-  padding-bottom: 0.75em;
-  border-bottom: 1px solid #bbb;
+  font-size: 0.84em;
+  color: #333;
+  margin: 0.35em 0 0 0;
+  line-height: 1.45;
 }
 .meta a {
-  color: #333;
+  color: #222;
   word-break: break-all;
 }
+.read-time {
+  display: inline-block;
+  font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  font-size: 0.78em;
+  font-weight: bold;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border: 1px solid #222;
+  padding: 0.1em 0.45em;
+  margin-left: 0.35em;
+}
+.masthead {
+  text-align: center;
+  padding: 0.6em 0 0.7em 0;
+  border-top: 3px solid #111;
+  border-bottom: 3px double #111;
+  margin: 0 0 1.2em 0;
+}
+.masthead-title {
+  font-family: Georgia, "Palatino Linotype", Palatino, "Liberation Serif", serif;
+  font-size: 1.85em;
+  font-weight: bold;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  margin: 0 0 0.25em 0;
+}
+.dateline {
+  font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  font-size: 0.82em;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #333;
+  margin: 0;
+}
+.edition-toc {
+  list-style: none;
+  margin: 1em 0 0 0;
+  padding: 0;
+}
+.edition-toc li {
+  margin: 0;
+  padding: 0.65em 0;
+  border-bottom: 1px solid #999;
+  page-break-inside: avoid;
+}
+.edition-toc-num {
+  font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  font-size: 0.78em;
+  font-weight: bold;
+  letter-spacing: 0.05em;
+  color: #333;
+  margin-right: 0.45em;
+}
+.edition-toc-title {
+  font-weight: bold;
+  font-size: 1.05em;
+  text-decoration: none;
+  color: #111;
+}
+.edition-toc-meta {
+  font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  font-size: 0.8em;
+  color: #444;
+  margin: 0.2em 0 0 0;
+}
 p {
-  margin: 0 0 0.85em 0;
+  margin: 0 0 0.88em 0;
   text-align: left;
 }
 blockquote {
-  margin: 1em 0;
-  padding: 0.25em 0 0.25em 1em;
-  border-left: 3px solid #777;
+  margin: 1.15em 0.4em;
+  padding: 0.35em 0 0.35em 1.05em;
+  border-left: 3px solid #222;
   font-style: italic;
+  color: #111;
+}
+blockquote p:last-child {
+  margin-bottom: 0;
 }
 pre, code {
   font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
-  font-size: 0.88em;
+  font-size: 0.86em;
 }
 pre {
   white-space: pre-wrap;
   word-wrap: break-word;
-  padding: 0.65em 0.8em;
-  border: 1px solid #ccc;
+  padding: 0.65em 0.85em;
+  border: 1px solid #888;
   background-color: #f6f6f6;
   margin: 1em 0;
 }
@@ -144,8 +242,21 @@ li {
 }
 hr {
   border: 0;
-  border-top: 1px solid #bbb;
+  border-top: 1px solid #666;
   margin: 1.5em 0;
+}
+img, svg {
+  max-width: 100%;
+  height: auto;
+}
+figure {
+  margin: 1.1em 0;
+}
+figcaption {
+  font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  font-size: 0.82em;
+  color: #444;
+  margin-top: 0.35em;
 }
 table {
   border-collapse: collapse;
@@ -154,16 +265,32 @@ table {
   font-size: 0.9em;
 }
 th, td {
-  border: 1px solid #999;
+  border: 1px solid #555;
   padding: 0.35em 0.5em;
   text-align: left;
 }
 th {
   font-weight: bold;
+  border-bottom: 2px solid #111;
 }
 a {
   color: #111;
   text-decoration: underline;
+}
+.cover-page {
+  margin: 0;
+  padding: 0;
+  text-align: center;
+}
+.cover-wrap {
+  margin: 0;
+  padding: 0;
+  text-align: center;
+}
+.cover-img {
+  max-width: 100%;
+  max-height: 98vh;
+  height: auto;
 }
 """
 
@@ -904,8 +1031,700 @@ def fetch_url_article(
 
 
 # ---------------------------------------------------------------------------
-# EPUB 3.0 builder & validator
+# Reading time, date formatting, & monochrome e-ink cover generation
 # ---------------------------------------------------------------------------
+
+WORDS_PER_MINUTE = 230
+COVER_WIDTH = 1200
+COVER_HEIGHT = 1600
+
+_SERIF_BOLD_FONT_PATHS = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSerif-Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Georgia Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
+)
+_SERIF_REGULAR_FONT_PATHS = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
+    "/System/Library/Fonts/Supplemental/Georgia.ttf",
+    "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+)
+_SANS_BOLD_FONT_PATHS = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+)
+_SANS_REGULAR_FONT_PATHS = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+)
+
+
+def estimate_reading_time_minutes(word_count: int, wpm: int = WORDS_PER_MINUTE) -> int:
+    """Estimate reading time in whole minutes (minimum 1)."""
+    words = max(0, int(word_count))
+    rate = max(1, int(wpm))
+    return max(1, int(round(words / rate)))
+
+
+def format_reading_time(word_count: int, wpm: int = WORDS_PER_MINUTE) -> str:
+    """Return a concise reading-time label such as '12 min read'."""
+    return f"{estimate_reading_time_minutes(word_count, wpm=wpm)} min read"
+
+
+def count_words_in_xhtml(xhtml: str) -> int:
+    """Count plain-text words in an XHTML fragment."""
+    if not xhtml:
+        return 0
+    if BeautifulSoup is not None:
+        plain = BeautifulSoup(xhtml, "html.parser").get_text(" ", strip=True)
+    else:
+        plain = re.sub(r"<[^>]+>", " ", xhtml)
+    return len(plain.split())
+
+
+def format_display_date(date_str: str) -> str:
+    """Format an ISO YYYY-MM-DD date into a newspaper dateline (e.g. 'Friday, December 25, 2026')."""
+    raw = (date_str or "").strip()
+    if not raw:
+        return ""
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", raw)
+    if not m:
+        return raw
+    try:
+        dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return raw
+    return f"{dt.strftime('%A')}, {dt.strftime('%B')} {dt.day}, {dt.year}"
+
+
+def format_short_date(date_str: str) -> str:
+    """Format an ISO YYYY-MM-DD date into a compact cover date (e.g. 'Dec 25, 2026')."""
+    raw = (date_str or "").strip()
+    if not raw:
+        return ""
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", raw)
+    if not m:
+        return raw
+    try:
+        dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return raw
+    return f"{dt.strftime('%b')} {dt.day}, {dt.year}"
+
+
+def _wrap_lines(text: str, width: int, max_lines: int) -> list[str]:
+    """Wrap text cleanly to at most max_lines, adding an ellipsis if truncated."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned:
+        return []
+    lines = textwrap.wrap(cleaned, width=max(8, width), break_long_words=True, break_on_hyphens=True)
+    if len(lines) <= max_lines:
+        return lines
+    kept = lines[:max_lines]
+    last = kept[-1].rstrip(" .,;:-")
+    if len(last) >= width:
+        last = last[: max(1, width - 1)].rstrip(" .,;:-")
+    kept[-1] = last + "…"
+    return kept
+
+
+def _truncate_text(text: str, max_chars: int) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 1)].rstrip(" .,;:-") + "…"
+
+
+def generate_article_cover_svg(
+    title: str,
+    *,
+    source: str = "",
+    author: str = "",
+    date: str = "",
+    word_count: int = 0,
+) -> str:
+    """Generate a crisp monochrome magazine/newspaper card SVG cover for e-ink."""
+    kicker = _truncate_text((source or "SAVED READING").upper(), 42)
+    date_label = _truncate_text(format_short_date(date).upper(), 24) if date else ""
+    read_label = format_reading_time(word_count).upper() if word_count > 0 else "ARTICLE"
+    words_label = f"{word_count:,} WORDS" if word_count > 0 else ""
+
+    title_clean = re.sub(r"\s+", " ", (title or "Untitled").strip())
+    if len(title_clean) <= 26:
+        title_size, wrap_width, line_height = 88, 18, 108
+    elif len(title_clean) <= 55:
+        title_size, wrap_width, line_height = 74, 22, 92
+    elif len(title_clean) <= 95:
+        title_size, wrap_width, line_height = 62, 26, 78
+    else:
+        title_size, wrap_width, line_height = 52, 30, 66
+    title_lines = _wrap_lines(title_clean, wrap_width, max_lines=6)
+
+    y_title_start = 420
+    title_svg_parts: list[str] = []
+    for idx, line in enumerate(title_lines):
+        y = y_title_start + idx * line_height
+        title_svg_parts.append(
+            f'  <text x="110" y="{y}" font-family="Georgia, \'Times New Roman\', serif" '
+            f'font-size="{title_size}" font-weight="bold" fill="#000000">{_escape_text(line)}</text>'
+        )
+
+    after_title_y = y_title_start + max(1, len(title_lines)) * line_height + 36
+    author_svg = ""
+    if author:
+        author_line = _truncate_text(f"By {author}", 48)
+        author_svg = (
+            f'  <line x1="110" y1="{after_title_y}" x2="260" y2="{after_title_y}" '
+            f'stroke="#000000" stroke-width="4"/>\n'
+            f'  <text x="110" y="{after_title_y + 62}" font-family="Georgia, \'Times New Roman\', serif" '
+            f'font-size="38" font-style="italic" fill="#222222">{_escape_text(author_line)}</text>\n'
+        )
+
+    date_svg = ""
+    if date_label:
+        date_svg = (
+            f'  <text x="1090" y="156" text-anchor="end" '
+            f'font-family="Helvetica, Arial, sans-serif" font-size="28" '
+            f'letter-spacing="2" fill="#333333">{_escape_text(date_label)}</text>\n'
+        )
+
+    words_svg = ""
+    if words_label:
+        words_svg = (
+            f'  <text x="1090" y="1442" text-anchor="end" '
+            f'font-family="Helvetica, Arial, sans-serif" font-size="28" '
+            f'letter-spacing="2" fill="#333333">{_escape_text(words_label)}</text>\n'
+        )
+
+    svg = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {COVER_WIDTH} {COVER_HEIGHT}" '
+        f'width="{COVER_WIDTH}" height="{COVER_HEIGHT}">\n'
+        f'  <rect x="0" y="0" width="{COVER_WIDTH}" height="{COVER_HEIGHT}" fill="#ffffff"/>\n'
+        '  <rect x="52" y="52" width="1096" height="1496" fill="none" stroke="#000000" stroke-width="5"/>\n'
+        '  <rect x="66" y="66" width="1068" height="1468" fill="none" stroke="#000000" stroke-width="1.5"/>\n'
+        f'  <text x="110" y="156" font-family="Helvetica, Arial, sans-serif" font-size="30" '
+        f'font-weight="bold" letter-spacing="3" fill="#000000">{_escape_text(kicker)}</text>\n'
+        f'{date_svg}'
+        '  <line x1="110" y1="186" x2="1090" y2="186" stroke="#000000" stroke-width="4"/>\n'
+        '  <line x1="110" y1="196" x2="1090" y2="196" stroke="#000000" stroke-width="1.5"/>\n'
+        + "\n".join(title_svg_parts)
+        + "\n"
+        + author_svg
+        + '  <line x1="110" y1="1365" x2="1090" y2="1365" stroke="#000000" stroke-width="2"/>\n'
+        '  <rect x="110" y="1402" width="320" height="58" fill="#000000"/>\n'
+        f'  <text x="270" y="1441" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" '
+        f'font-size="28" font-weight="bold" letter-spacing="2" fill="#ffffff">{_escape_text(read_label)}</text>\n'
+        f'{words_svg}'
+        "</svg>\n"
+    )
+    _validate_xml(svg, "article cover SVG")
+    return svg
+
+
+def generate_newspaper_cover_svg(
+    masthead: str,
+    articles: list[dict[str, Any]],
+    *,
+    date: str = "",
+) -> str:
+    """Generate a crisp monochrome newspaper front-page SVG cover for a Daily Edition."""
+    masthead_clean = re.sub(r"\s+", " ", (masthead or "The Daily Edition").strip()).upper()
+    if len(masthead_clean) <= 18:
+        masthead_size = 76
+    elif len(masthead_clean) <= 28:
+        masthead_size = 60
+    else:
+        masthead_size = 46
+
+    total_words = sum(int(a.get("word_count") or 0) for a in articles)
+    story_count = len(articles)
+    story_label = "1 STORY" if story_count == 1 else f"{story_count} STORIES"
+    dateline_left = _truncate_text(format_display_date(date).upper() if date else "SPECIAL EDITION", 36)
+    dateline_right = f"{story_label} · {format_reading_time(total_words).upper()}"
+
+    body_parts: list[str] = []
+
+    if articles:
+        lead = articles[0]
+        lead_source = _truncate_text(str(lead.get("source") or "FEATURED").upper(), 36)
+        lead_read = format_reading_time(int(lead.get("word_count") or 0)).upper()
+        lead_lines = _wrap_lines(str(lead.get("title") or "Untitled"), 26, max_lines=3)
+        body_parts.append(
+            f'  <text x="100" y="340" font-family="Helvetica, Arial, sans-serif" font-size="24" '
+            f'font-weight="bold" letter-spacing="2" fill="#333333">'
+            f'{_escape_text(f"LEAD STORY · {lead_source} · {lead_read}")}</text>'
+        )
+        y = 415
+        for line in lead_lines:
+            body_parts.append(
+                f'  <text x="100" y="{y}" font-family="Georgia, \'Times New Roman\', serif" '
+                f'font-size="58" font-weight="bold" fill="#000000">{_escape_text(line)}</text>'
+            )
+            y += 70
+        lead_author = str(lead.get("author") or "").strip()
+        if lead_author:
+            body_parts.append(
+                f'  <text x="100" y="{y + 6}" font-family="Georgia, \'Times New Roman\', serif" '
+                f'font-size="30" font-style="italic" fill="#333333">'
+                f'{_escape_text(_truncate_text(f"By {lead_author}", 54))}</text>'
+            )
+            y += 46
+
+        rule_y = max(y + 18, 600)
+        body_parts.append(
+            f'  <line x1="100" y1="{rule_y}" x2="1100" y2="{rule_y}" stroke="#000000" stroke-width="3"/>'
+        )
+        body_parts.append(
+            f'  <text x="100" y="{rule_y + 50}" font-family="Helvetica, Arial, sans-serif" font-size="24" '
+            f'font-weight="bold" letter-spacing="3" fill="#000000">IN THIS EDITION</text>'
+        )
+
+        list_y = rule_y + 104
+        max_rows = 6
+        shown = articles[:max_rows]
+        for idx, art in enumerate(shown, start=1):
+            num = f"{idx:02d}"
+            art_title = _truncate_text(str(art.get("title") or "Untitled"), 52)
+            art_src = str(art.get("source") or "").strip()
+            art_read = format_reading_time(int(art.get("word_count") or 0))
+            meta_txt = f"{art_src} · {art_read}" if art_src else art_read
+            meta_txt = _truncate_text(meta_txt, 60)
+
+            body_parts.append(
+                f'  <text x="100" y="{list_y}" font-family="Helvetica, Arial, sans-serif" '
+                f'font-size="28" font-weight="bold" fill="#000000">{num}</text>'
+            )
+            body_parts.append(
+                f'  <text x="160" y="{list_y}" font-family="Georgia, \'Times New Roman\', serif" '
+                f'font-size="31" font-weight="bold" fill="#000000">{_escape_text(art_title)}</text>'
+            )
+            body_parts.append(
+                f'  <text x="160" y="{list_y + 34}" font-family="Helvetica, Arial, sans-serif" '
+                f'font-size="22" fill="#444444">{_escape_text(meta_txt)}</text>'
+            )
+            if idx < len(shown):
+                body_parts.append(
+                    f'  <line x1="160" y1="{list_y + 56}" x2="1100" y2="{list_y + 56}" '
+                    f'stroke="#999999" stroke-width="1"/>'
+                )
+            list_y += 98
+
+        remaining = len(articles) - len(shown)
+        if remaining > 0:
+            more_label = "+ 1 more story inside" if remaining == 1 else f"+ {remaining} more stories inside"
+            body_parts.append(
+                f'  <text x="160" y="{min(list_y + 10, 1455)}" font-family="Helvetica, Arial, sans-serif" '
+                f'font-size="24" font-style="italic" fill="#333333">{_escape_text(more_label)}</text>'
+            )
+
+    svg = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {COVER_WIDTH} {COVER_HEIGHT}" '
+        f'width="{COVER_WIDTH}" height="{COVER_HEIGHT}">\n'
+        f'  <rect x="0" y="0" width="{COVER_WIDTH}" height="{COVER_HEIGHT}" fill="#ffffff"/>\n'
+        '  <rect x="44" y="44" width="1112" height="1512" fill="none" stroke="#000000" stroke-width="4"/>\n'
+        '  <line x1="100" y1="98" x2="1100" y2="98" stroke="#000000" stroke-width="6"/>\n'
+        f'  <text x="600" y="182" text-anchor="middle" font-family="Georgia, \'Times New Roman\', serif" '
+        f'font-size="{masthead_size}" font-weight="bold" letter-spacing="4" fill="#000000">'
+        f'{_escape_text(masthead_clean)}</text>\n'
+        '  <line x1="100" y1="214" x2="1100" y2="214" stroke="#000000" stroke-width="3"/>\n'
+        f'  <text x="100" y="250" font-family="Helvetica, Arial, sans-serif" font-size="24" '
+        f'font-weight="bold" letter-spacing="2" fill="#111111">{_escape_text(dateline_left)}</text>\n'
+        f'  <text x="1100" y="250" text-anchor="end" font-family="Helvetica, Arial, sans-serif" '
+        f'font-size="24" font-weight="bold" letter-spacing="2" fill="#111111">{_escape_text(dateline_right)}</text>\n'
+        '  <line x1="100" y1="270" x2="1100" y2="270" stroke="#000000" stroke-width="1.5"/>\n'
+        '  <line x1="100" y1="277" x2="1100" y2="277" stroke="#000000" stroke-width="4"/>\n'
+        + "\n".join(body_parts)
+        + "\n"
+        '  <line x1="100" y1="1490" x2="1100" y2="1490" stroke="#000000" stroke-width="3"/>\n'
+        '  <text x="600" y="1526" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" '
+        'font-size="20" letter-spacing="3" fill="#333333">E-INK DAILY EDITION</text>\n'
+        "</svg>\n"
+    )
+    _validate_xml(svg, "newspaper cover SVG")
+    return svg
+
+
+def _load_pil_font(paths: tuple[str, ...], size: int) -> Any | None:
+    if ImageFont is None:
+        return None
+    for path in paths:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return None
+
+
+def _try_render_article_cover_png(
+    title: str,
+    *,
+    source: str = "",
+    author: str = "",
+    date: str = "",
+    word_count: int = 0,
+) -> bytes | None:
+    """Render a crisp grayscale PNG cover using Pillow when available, else return None."""
+    if Image is None or ImageDraw is None or ImageFont is None:
+        return None
+    title_clean = re.sub(r"\s+", " ", (title or "Untitled").strip())
+    if len(title_clean) <= 26:
+        title_size, wrap_width, line_height = 84, 18, 102
+    elif len(title_clean) <= 55:
+        title_size, wrap_width, line_height = 70, 22, 86
+    elif len(title_clean) <= 95:
+        title_size, wrap_width, line_height = 58, 26, 74
+    else:
+        title_size, wrap_width, line_height = 48, 30, 62
+
+    f_title = _load_pil_font(_SERIF_BOLD_FONT_PATHS, title_size)
+    f_kicker = _load_pil_font(_SANS_BOLD_FONT_PATHS, 28)
+    f_meta = _load_pil_font(_SANS_REGULAR_FONT_PATHS, 26)
+    f_author = _load_pil_font(_SERIF_REGULAR_FONT_PATHS, 36)
+    if not (f_title and f_kicker and f_meta and f_author):
+        return None
+
+    img = Image.new("L", (COVER_WIDTH, COVER_HEIGHT), color=255)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([52, 52, 1148, 1548], outline=0, width=5)
+    draw.rectangle([66, 66, 1134, 1534], outline=0, width=2)
+
+    kicker = _truncate_text((source or "SAVED READING").upper(), 42)
+    draw.text((110, 126), kicker, fill=0, font=f_kicker)
+    if date:
+        date_label = _truncate_text(format_short_date(date).upper(), 24)
+        draw.text((1090, 128), date_label, fill=50, font=f_meta, anchor="ra")
+
+    draw.line([(110, 186), (1090, 186)], fill=0, width=4)
+    draw.line([(110, 196), (1090, 196)], fill=0, width=2)
+
+    y = 350
+    for line in _wrap_lines(title_clean, wrap_width, max_lines=6):
+        draw.text((110, y), line, fill=0, font=f_title)
+        y += line_height
+
+    if author:
+        y += 30
+        draw.line([(110, y), (260, y)], fill=0, width=4)
+        draw.text((110, y + 26), _truncate_text(f"By {author}", 48), fill=35, font=f_author)
+
+    draw.line([(110, 1365), (1090, 1365)], fill=0, width=2)
+    read_label = format_reading_time(word_count).upper() if word_count > 0 else "ARTICLE"
+    draw.rectangle([110, 1402, 430, 1460], fill=0)
+    draw.text((270, 1431), read_label, fill=255, font=f_kicker, anchor="mm")
+    if word_count > 0:
+        draw.text((1090, 1431), f"{word_count:,} WORDS", fill=50, font=f_meta, anchor="rm")
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def _try_render_newspaper_cover_png(
+    masthead: str,
+    articles: list[dict[str, Any]],
+    *,
+    date: str = "",
+) -> bytes | None:
+    """Render a crisp grayscale PNG newspaper front-page cover via Pillow when available."""
+    if Image is None or ImageDraw is None or ImageFont is None:
+        return None
+    masthead_clean = re.sub(r"\s+", " ", (masthead or "The Daily Edition").strip()).upper()
+    masthead_size = 72 if len(masthead_clean) <= 18 else (56 if len(masthead_clean) <= 28 else 44)
+
+    f_mast = _load_pil_font(_SERIF_BOLD_FONT_PATHS, masthead_size)
+    f_lead = _load_pil_font(_SERIF_BOLD_FONT_PATHS, 54)
+    f_item = _load_pil_font(_SERIF_BOLD_FONT_PATHS, 29)
+    f_sans_bold = _load_pil_font(_SANS_BOLD_FONT_PATHS, 23)
+    f_sans = _load_pil_font(_SANS_REGULAR_FONT_PATHS, 21)
+    f_author = _load_pil_font(_SERIF_REGULAR_FONT_PATHS, 28)
+    if not (f_mast and f_lead and f_item and f_sans_bold and f_sans and f_author):
+        return None
+
+    img = Image.new("L", (COVER_WIDTH, COVER_HEIGHT), color=255)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([44, 44, 1156, 1556], outline=0, width=4)
+    draw.line([(100, 98), (1100, 98)], fill=0, width=6)
+    draw.text((600, 154), masthead_clean, fill=0, font=f_mast, anchor="mm")
+    draw.line([(100, 214), (1100, 214)], fill=0, width=3)
+
+    total_words = sum(int(a.get("word_count") or 0) for a in articles)
+    story_count = len(articles)
+    story_label = "1 STORY" if story_count == 1 else f"{story_count} STORIES"
+    dateline_left = _truncate_text(format_display_date(date).upper() if date else "SPECIAL EDITION", 36)
+    dateline_right = f"{story_label} · {format_reading_time(total_words).upper()}"
+    draw.text((100, 242), dateline_left, fill=15, font=f_sans_bold, anchor="lm")
+    draw.text((1100, 242), dateline_right, fill=15, font=f_sans_bold, anchor="rm")
+    draw.line([(100, 270), (1100, 270)], fill=0, width=2)
+    draw.line([(100, 277), (1100, 277)], fill=0, width=4)
+
+    if articles:
+        lead = articles[0]
+        lead_source = _truncate_text(str(lead.get("source") or "FEATURED").upper(), 36)
+        lead_read = format_reading_time(int(lead.get("word_count") or 0)).upper()
+        draw.text((100, 318), f"LEAD STORY · {lead_source} · {lead_read}", fill=50, font=f_sans_bold)
+        y = 362
+        for line in _wrap_lines(str(lead.get("title") or "Untitled"), 26, max_lines=3):
+            draw.text((100, y), line, fill=0, font=f_lead)
+            y += 66
+        lead_author = str(lead.get("author") or "").strip()
+        if lead_author:
+            draw.text((100, y + 6), _truncate_text(f"By {lead_author}", 54), fill=50, font=f_author)
+            y += 46
+
+        rule_y = max(y + 18, 600)
+        draw.line([(100, rule_y), (1100, rule_y)], fill=0, width=3)
+        draw.text((100, rule_y + 26), "IN THIS EDITION", fill=0, font=f_sans_bold)
+
+        list_y = rule_y + 78
+        shown = articles[:6]
+        for idx, art in enumerate(shown, start=1):
+            num = f"{idx:02d}"
+            art_title = _truncate_text(str(art.get("title") or "Untitled"), 52)
+            art_src = str(art.get("source") or "").strip()
+            art_read = format_reading_time(int(art.get("word_count") or 0))
+            meta_txt = _truncate_text(f"{art_src} · {art_read}" if art_src else art_read, 60)
+
+            draw.text((100, list_y + 2), num, fill=0, font=f_sans_bold)
+            draw.text((160, list_y), art_title, fill=0, font=f_item)
+            draw.text((160, list_y + 38), meta_txt, fill=68, font=f_sans)
+            if idx < len(shown):
+                draw.line([(160, list_y + 76), (1100, list_y + 76)], fill=150, width=1)
+            list_y += 98
+
+        remaining = len(articles) - len(shown)
+        if remaining > 0:
+            more_label = "+ 1 more story inside" if remaining == 1 else f"+ {remaining} more stories inside"
+            draw.text((160, min(list_y, 1445)), more_label, fill=50, font=f_sans)
+
+    draw.line([(100, 1490), (1100, 1490)], fill=0, width=3)
+    draw.text((600, 1522), "E-INK DAILY EDITION", fill=50, font=f_sans, anchor="mm")
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def create_article_cover(
+    title: str,
+    *,
+    source: str = "",
+    author: str = "",
+    date: str = "",
+    word_count: int = 0,
+    prefer_png: bool = True,
+) -> tuple[str, str, bytes]:
+    """Return (filename, media_type, bytes) for an article cover (PNG via Pillow or pure-Python SVG)."""
+    if prefer_png:
+        png = _try_render_article_cover_png(
+            title, source=source, author=author, date=date, word_count=word_count
+        )
+        if png is not None:
+            return "cover.png", "image/png", png
+    svg = generate_article_cover_svg(
+        title, source=source, author=author, date=date, word_count=word_count
+    )
+    return "cover.svg", "image/svg+xml", svg.encode("utf-8")
+
+
+def create_newspaper_cover(
+    masthead: str,
+    articles: list[dict[str, Any]],
+    *,
+    date: str = "",
+    prefer_png: bool = True,
+) -> tuple[str, str, bytes]:
+    """Return (filename, media_type, bytes) for a Daily Edition cover (PNG via Pillow or pure-Python SVG)."""
+    if prefer_png:
+        png = _try_render_newspaper_cover_png(masthead, articles, date=date)
+        if png is not None:
+            return "cover.png", "image/png", png
+    svg = generate_newspaper_cover_svg(masthead, articles, date=date)
+    return "cover.svg", "image/svg+xml", svg.encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# EPUB 3.0 builder, Daily Edition bundler, & validator
+# ---------------------------------------------------------------------------
+
+
+def _validate_xml(xml_text: str, label: str) -> None:
+    try:
+        ET.fromstring(xml_text.encode("utf-8"))
+    except ET.ParseError as exc:
+        raise ValueError(f"Generated {label} is not well-formed XML: {exc}") from exc
+
+
+def _build_container_xml() -> str:
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">\n'
+        "  <rootfiles>\n"
+        '    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>\n'
+        "  </rootfiles>\n"
+        "</container>\n"
+    )
+
+
+def _build_cover_xhtml(language: str, title: str, cover_href: str) -> str:
+    xhtml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<!DOCTYPE html>\n'
+        f'<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="{_escape_attr(language)}">\n'
+        "<head>\n"
+        f"  <title>{_escape_text(title)}</title>\n"
+        '  <link rel="stylesheet" type="text/css" href="style.css"/>\n'
+        "</head>\n"
+        '<body class="cover-page">\n'
+        '  <div class="cover-wrap">\n'
+        f'    <img src="{_escape_attr(cover_href)}" alt="{_escape_attr(title)}" class="cover-img"/>\n'
+        "  </div>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+    _validate_xml(xhtml, "cover.xhtml")
+    return xhtml
+
+
+def _build_nav_xhtml(
+    language: str,
+    entries: list[tuple[str, str]],
+    *,
+    landmarks: list[tuple[str, str, str]] | None = None,
+) -> str:
+    li_lines = [
+        f'      <li><a href="{_escape_attr(href)}">{_escape_text(label)}</a></li>'
+        for label, href in entries
+    ]
+    landmarks_block = ""
+    if landmarks:
+        lm_lines = [
+            f'      <li><a epub:type="{_escape_attr(ep_type)}" href="{_escape_attr(href)}">{_escape_text(label)}</a></li>'
+            for ep_type, label, href in landmarks
+        ]
+        landmarks_block = (
+            '  <nav epub:type="landmarks" id="landmarks" hidden="">\n'
+            "    <h2>Landmarks</h2>\n"
+            "    <ol>\n"
+            + "\n".join(lm_lines)
+            + "\n    </ol>\n"
+            "  </nav>\n"
+        )
+    nav_xhtml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<!DOCTYPE html>\n'
+        f'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="{_escape_attr(language)}">\n'
+        "<head>\n"
+        "  <title>Contents</title>\n"
+        '  <link rel="stylesheet" type="text/css" href="style.css"/>\n'
+        "</head>\n"
+        "<body>\n"
+        '  <nav epub:type="toc" id="toc">\n'
+        "    <h1>Contents</h1>\n"
+        "    <ol>\n"
+        + "\n".join(li_lines)
+        + "\n    </ol>\n"
+        "  </nav>\n"
+        + landmarks_block
+        + "</body>\n"
+        "</html>\n"
+    )
+    _validate_xml(nav_xhtml, "nav.xhtml")
+    return nav_xhtml
+
+
+def _build_toc_ncx(book_id: str, title: str, entries: list[tuple[str, str]]) -> str:
+    """Build EPUB 2 NCX table of contents so KOReader renders chapter ticks for every entry."""
+    nav_points: list[str] = []
+    for order, (label, href) in enumerate(entries, start=1):
+        nav_points.append(
+            f'    <navPoint id="navPoint-{order}" playOrder="{order}">\n'
+            f"      <navLabel><text>{_escape_text(label)}</text></navLabel>\n"
+            f'      <content src="{_escape_attr(href)}"/>\n'
+            "    </navPoint>"
+        )
+    ncx = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">\n'
+        "  <head>\n"
+        f'    <meta name="dtb:uid" content="{_escape_attr(book_id)}"/>\n'
+        '    <meta name="dtb:depth" content="1"/>\n'
+        '    <meta name="dtb:totalPageCount" content="0"/>\n'
+        '    <meta name="dtb:maxPageNumber" content="0"/>\n'
+        "  </head>\n"
+        f"  <docTitle><text>{_escape_text(title)}</text></docTitle>\n"
+        "  <navMap>\n"
+        + "\n".join(nav_points)
+        + "\n  </navMap>\n"
+        "</ncx>\n"
+    )
+    _validate_xml(ncx, "toc.ncx")
+    return ncx
+
+
+def _build_story_header_html(
+    title: str,
+    *,
+    author: str = "",
+    source: str = "",
+    date: str = "",
+    url: str = "",
+    word_count: int = 0,
+    kicker: str = "",
+) -> str:
+    kicker_parts: list[str] = []
+    if kicker:
+        kicker_parts.append(kicker)
+    if source:
+        kicker_parts.append(source)
+    kicker_html = (
+        f'  <p class="story-kicker">{_escape_text(" · ".join(kicker_parts))}</p>\n'
+        if kicker_parts
+        else ""
+    )
+
+    meta_parts: list[str] = []
+    if author:
+        meta_parts.append(_escape_text(author))
+    if source and source.lower() != author.lower():
+        meta_parts.append(_escape_text(source))
+    if date:
+        meta_parts.append(_escape_text(date))
+    meta_line = " · ".join(meta_parts)
+    read_badge = (
+        f'<span class="read-time">{_escape_text(format_reading_time(word_count))}</span>'
+        if word_count > 0
+        else ""
+    )
+    link_line = (
+        f'<br/><a href="{_escape_attr(url)}">{_escape_text(url)}</a>'
+        if url and url.lower().startswith(("http://", "https://"))
+        else ""
+    )
+    if meta_line or read_badge or link_line:
+        meta_block = f'  <p class="meta">{meta_line}{read_badge}{link_line}</p>\n'
+    else:
+        meta_block = ""
+
+    return (
+        '  <div class="story-header">\n'
+        f"{kicker_html}"
+        f"  <h1>{_escape_text(title)}</h1>\n"
+        f"{meta_block}"
+        "  </div>"
+    )
 
 
 def build_epub(
@@ -919,27 +1738,24 @@ def build_epub(
     url: str = "",
     identifier: str = "",
     language: str = "en",
+    word_count: int | None = None,
+    include_cover: bool = True,
 ) -> None:
-    """Create a clean, valid, e-ink-friendly EPUB 3.0 file."""
+    """Create a clean, valid, e-ink-friendly EPUB 3.0 file with cover and NCX/Nav TOC."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     book_id = identifier or f"urn:uuid:{uuid.uuid4()}"
     creator = author or source or "Saved Reading"
     modified_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    words = word_count if word_count is not None else count_words_in_xhtml(body_xhtml)
 
-    meta_parts: list[str] = []
-    if author:
-        meta_parts.append(_escape_text(author))
-    if source and source.lower() != author.lower():
-        meta_parts.append(_escape_text(source))
-    if date:
-        meta_parts.append(_escape_text(date))
-    meta_line = " · ".join(meta_parts)
-    link_line = (
-        f'<br/><a href="{_escape_attr(url)}">{_escape_text(url)}</a>'
-        if url and url.lower().startswith(("http://", "https://"))
-        else ""
+    header_html = _build_story_header_html(
+        title,
+        author=author,
+        source=source,
+        date=date,
+        url=url,
+        word_count=words,
     )
-    meta_block = f'<p class="meta">{meta_line}{link_line}</p>' if (meta_line or link_line) else ""
 
     content_xhtml = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -950,35 +1766,49 @@ def build_epub(
         '  <link rel="stylesheet" type="text/css" href="style.css"/>\n'
         "</head>\n"
         "<body>\n"
-        f"  <h1>{_escape_text(title)}</h1>\n"
-        f"  {meta_block}\n"
+        f"{header_html}\n"
         f"  {body_xhtml}\n"
         "</body>\n"
         "</html>\n"
     )
+    _validate_xml(content_xhtml, "XHTML")
 
-    try:
-        ET.fromstring(content_xhtml.encode("utf-8"))
-    except ET.ParseError as exc:
-        raise ValueError(f"Generated XHTML is not well-formed XML: {exc}") from exc
+    toc_entries = [(title, "content.xhtml")]
+    landmarks: list[tuple[str, str, str]] = []
+    manifest_extra: list[str] = []
+    spine_extra: list[str] = []
+    meta_extra: list[str] = []
+    cover_files: list[tuple[str, bytes]] = []
 
-    nav_xhtml = (
-        '<?xml version="1.0" encoding="utf-8"?>\n'
-        '<!DOCTYPE html>\n'
-        f'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="{_escape_attr(language)}">\n'
-        "<head>\n"
-        "  <title>Contents</title>\n"
-        "</head>\n"
-        "<body>\n"
-        '  <nav epub:type="toc" id="toc">\n'
-        "    <h1>Contents</h1>\n"
-        "    <ol>\n"
-        f'      <li><a href="content.xhtml">{_escape_text(title)}</a></li>\n'
-        "    </ol>\n"
-        "  </nav>\n"
-        "</body>\n"
-        "</html>\n"
-    )
+    if include_cover:
+        cover_name, cover_mime, cover_bytes = create_article_cover(
+            title,
+            source=source,
+            author=author,
+            date=date,
+            word_count=words,
+        )
+        cover_xhtml = _build_cover_xhtml(language, title, cover_name)
+        meta_extra.append('    <meta name="cover" content="cover-image"/>')
+        manifest_extra.append(
+            f'    <item id="cover-image" href="{_escape_attr(cover_name)}" '
+            f'media-type="{_escape_attr(cover_mime)}" properties="cover-image"/>'
+        )
+        manifest_extra.append(
+            '    <item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>'
+        )
+        spine_extra.append('    <itemref idref="cover"/>')
+        landmarks.append(("cover", "Cover", "cover.xhtml"))
+        cover_files.append((f"OEBPS/{cover_name}", cover_bytes))
+        cover_files.append(("OEBPS/cover.xhtml", cover_xhtml.encode("utf-8")))
+
+    landmarks.append(("bodymatter", title, "content.xhtml"))
+    nav_xhtml = _build_nav_xhtml(language, toc_entries, landmarks=landmarks)
+    toc_ncx = _build_toc_ncx(book_id, title, toc_entries)
+
+    meta_extra_block = ("\n" + "\n".join(meta_extra)) if meta_extra else ""
+    manifest_extra_block = ("\n" + "\n".join(manifest_extra)) if manifest_extra else ""
+    spine_extra_block = ("\n" + "\n".join(spine_extra)) if spine_extra else ""
 
     content_opf = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -988,35 +1818,232 @@ def build_epub(
         f'    <dc:title>{_escape_text(title)}</dc:title>\n'
         f'    <dc:language>{_escape_text(language)}</dc:language>\n'
         f'    <dc:creator>{_escape_text(creator)}</dc:creator>\n'
-        f'    <meta property="dcterms:modified">{modified_utc}</meta>\n'
+        f'    <meta property="dcterms:modified">{modified_utc}</meta>{meta_extra_block}\n'
         "  </metadata>\n"
         "  <manifest>\n"
         '    <item id="content" href="content.xhtml" media-type="application/xhtml+xml"/>\n'
         '    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>\n'
-        '    <item id="css" href="style.css" media-type="text/css"/>\n'
+        '    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>\n'
+        '    <item id="css" href="style.css" media-type="text/css"/>'
+        f"{manifest_extra_block}\n"
         "  </manifest>\n"
-        "  <spine>\n"
+        '  <spine toc="ncx">'
+        f"{spine_extra_block}\n"
         '    <itemref idref="content"/>\n'
         "  </spine>\n"
         "</package>\n"
     )
+    _validate_xml(content_opf, "content.opf")
 
-    container_xml = (
-        '<?xml version="1.0" encoding="utf-8"?>\n'
-        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">\n'
-        "  <rootfiles>\n"
-        '    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>\n'
-        "  </rootfiles>\n"
-        "</container>\n"
-    )
+    container_xml = _build_container_xml()
 
     with zipfile.ZipFile(output_path, "w") as zf:
         zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
         zf.writestr("META-INF/container.xml", container_xml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
         zf.writestr("OEBPS/content.opf", content_opf.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
         zf.writestr("OEBPS/nav.xhtml", nav_xhtml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/toc.ncx", toc_ncx.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
         zf.writestr("OEBPS/style.css", EPUB_CSS.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        for zip_name, payload in cover_files:
+            zf.writestr(zip_name, payload, compress_type=zipfile.ZIP_DEFLATED)
         zf.writestr("OEBPS/content.xhtml", content_xhtml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+
+
+def build_newspaper_epub(
+    output_path: Path,
+    articles: list[dict[str, Any]],
+    *,
+    title: str = "The Daily Edition",
+    date: str = "",
+    language: str = "en",
+    identifier: str = "",
+    include_cover: bool = True,
+) -> None:
+    """Compile multiple articles into a single newspaper-style Daily Edition EPUB 3 file."""
+    if not articles:
+        raise ValueError("Cannot build a newspaper Daily Edition with no articles")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    edition_date = (date or datetime.now().strftime("%Y-%m-%d")).strip()
+    display_date = format_display_date(edition_date) or edition_date
+    masthead = (title or "The Daily Edition").strip()
+    book_title = f"{masthead} — {edition_date}" if edition_date and edition_date not in masthead else masthead
+    book_id = identifier or f"urn:uuid:{uuid.uuid4()}"
+    modified_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    normalized_articles: list[dict[str, Any]] = []
+    for idx, art in enumerate(articles, start=1):
+        body = str(art.get("body_xhtml") or "")
+        wc = art.get("word_count")
+        words = int(wc) if wc is not None else count_words_in_xhtml(body)
+        normalized_articles.append({
+            "index": idx,
+            "href": f"story_{idx:02d}.xhtml",
+            "id": f"story_{idx:02d}",
+            "title": str(art.get("title") or f"Story {idx}").strip(),
+            "author": str(art.get("author") or "").strip(),
+            "source": str(art.get("source") or "").strip(),
+            "date": str(art.get("date") or "").strip(),
+            "url": str(art.get("url") or "").strip(),
+            "body_xhtml": body,
+            "word_count": words,
+        })
+
+    total_words = sum(a["word_count"] for a in normalized_articles)
+    total_stories = len(normalized_articles)
+    story_count_label = "1 story" if total_stories == 1 else f"{total_stories} stories"
+    total_read_label = format_reading_time(total_words)
+
+    front_items: list[str] = []
+    for art in normalized_articles:
+        meta_bits: list[str] = []
+        if art["source"]:
+            meta_bits.append(art["source"])
+        if art["author"]:
+            meta_bits.append(art["author"])
+        meta_bits.append(format_reading_time(art["word_count"]))
+        meta_str = " · ".join(meta_bits)
+        front_items.append(
+            "      <li>\n"
+            f'        <span class="edition-toc-num">{art["index"]:02d}</span>'
+            f'<a class="edition-toc-title" href="{_escape_attr(art["href"])}">{_escape_text(art["title"])}</a>\n'
+            f'        <p class="edition-toc-meta">{_escape_text(meta_str)}</p>\n'
+            "      </li>"
+        )
+
+    frontpage_xhtml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<!DOCTYPE html>\n'
+        f'<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="{_escape_attr(language)}">\n'
+        "<head>\n"
+        f"  <title>{_escape_text(book_title)}</title>\n"
+        '  <link rel="stylesheet" type="text/css" href="style.css"/>\n'
+        "</head>\n"
+        "<body>\n"
+        '  <div class="masthead">\n'
+        f'    <p class="masthead-title">{_escape_text(masthead)}</p>\n'
+        f'    <p class="dateline">{_escape_text(display_date)} · {_escape_text(story_count_label)} · {_escape_text(total_read_label)}</p>\n'
+        "  </div>\n"
+        '  <ol class="edition-toc">\n'
+        + "\n".join(front_items)
+        + "\n  </ol>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+    _validate_xml(frontpage_xhtml, "frontpage.xhtml")
+
+    story_files: list[tuple[str, bytes]] = []
+    manifest_items: list[str] = [
+        '    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
+        '    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>',
+        '    <item id="css" href="style.css" media-type="text/css"/>',
+        '    <item id="frontpage" href="frontpage.xhtml" media-type="application/xhtml+xml"/>',
+    ]
+    spine_items: list[str] = []
+    meta_extra: list[str] = []
+    landmarks: list[tuple[str, str, str]] = []
+    cover_files: list[tuple[str, bytes]] = []
+
+    if include_cover:
+        cover_name, cover_mime, cover_bytes = create_newspaper_cover(
+            masthead,
+            normalized_articles,
+            date=edition_date,
+        )
+        cover_xhtml = _build_cover_xhtml(language, book_title, cover_name)
+        meta_extra.append('    <meta name="cover" content="cover-image"/>')
+        manifest_items.append(
+            f'    <item id="cover-image" href="{_escape_attr(cover_name)}" '
+            f'media-type="{_escape_attr(cover_mime)}" properties="cover-image"/>'
+        )
+        manifest_items.append(
+            '    <item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>'
+        )
+        spine_items.append('    <itemref idref="cover"/>')
+        landmarks.append(("cover", "Cover", "cover.xhtml"))
+        cover_files.append((f"OEBPS/{cover_name}", cover_bytes))
+        cover_files.append(("OEBPS/cover.xhtml", cover_xhtml.encode("utf-8")))
+
+    spine_items.append('    <itemref idref="frontpage"/>')
+    landmarks.append(("toc", "Front Page", "frontpage.xhtml"))
+    landmarks.append(("bodymatter", normalized_articles[0]["title"], normalized_articles[0]["href"]))
+
+    toc_entries: list[tuple[str, str]] = [("Front Page", "frontpage.xhtml")]
+
+    for art in normalized_articles:
+        kicker = f"Story {art['index']} of {total_stories}"
+        header_html = _build_story_header_html(
+            art["title"],
+            author=art["author"],
+            source=art["source"],
+            date=art["date"],
+            url=art["url"],
+            word_count=art["word_count"],
+            kicker=kicker,
+        )
+        story_xhtml = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<!DOCTYPE html>\n'
+            f'<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="{_escape_attr(language)}">\n'
+            "<head>\n"
+            f"  <title>{_escape_text(art['title'])}</title>\n"
+            '  <link rel="stylesheet" type="text/css" href="style.css"/>\n'
+            "</head>\n"
+            "<body>\n"
+            f"{header_html}\n"
+            f"  {art['body_xhtml']}\n"
+            "</body>\n"
+            "</html>\n"
+        )
+        _validate_xml(story_xhtml, art["href"])
+        story_files.append((f"OEBPS/{art['href']}", story_xhtml.encode("utf-8")))
+        manifest_items.append(
+            f'    <item id="{_escape_attr(art["id"])}" href="{_escape_attr(art["href"])}" '
+            'media-type="application/xhtml+xml"/>'
+        )
+        spine_items.append(f'    <itemref idref="{_escape_attr(art["id"])}"/>')
+        toc_entries.append(
+            (f"{art['title']} ({format_reading_time(art['word_count'])})", art["href"])
+        )
+
+    nav_xhtml = _build_nav_xhtml(language, toc_entries, landmarks=landmarks)
+    toc_ncx = _build_toc_ncx(book_id, book_title, toc_entries)
+    meta_extra_block = ("\n" + "\n".join(meta_extra)) if meta_extra else ""
+
+    content_opf = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">\n'
+        '  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n'
+        f'    <dc:identifier id="bookid">{_escape_text(book_id)}</dc:identifier>\n'
+        f'    <dc:title>{_escape_text(book_title)}</dc:title>\n'
+        f'    <dc:language>{_escape_text(language)}</dc:language>\n'
+        f'    <dc:creator>{_escape_text(masthead)}</dc:creator>\n'
+        f'    <meta property="dcterms:modified">{modified_utc}</meta>{meta_extra_block}\n'
+        "  </metadata>\n"
+        "  <manifest>\n"
+        + "\n".join(manifest_items)
+        + "\n  </manifest>\n"
+        '  <spine toc="ncx">\n'
+        + "\n".join(spine_items)
+        + "\n  </spine>\n"
+        "</package>\n"
+    )
+    _validate_xml(content_opf, "content.opf")
+
+    container_xml = _build_container_xml()
+
+    with zipfile.ZipFile(output_path, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        zf.writestr("META-INF/container.xml", container_xml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/content.opf", content_opf.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/nav.xhtml", nav_xhtml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/toc.ncx", toc_ncx.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/style.css", EPUB_CSS.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        for zip_name, payload in cover_files:
+            zf.writestr(zip_name, payload, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("OEBPS/frontpage.xhtml", frontpage_xhtml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        for zip_name, payload in story_files:
+            zf.writestr(zip_name, payload, compress_type=zipfile.ZIP_DEFLATED)
 
 
 def validate_existing_epub(path: Path) -> str | None:
@@ -1042,17 +2069,115 @@ def validate_existing_epub(path: Path) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+def _load_manifest_items(manifest_arg: str) -> list[Any]:
+    if manifest_arg == "-":
+        manifest = json.load(sys.stdin)
+    else:
+        with Path(manifest_arg).open("r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    if isinstance(manifest, dict) and isinstance(manifest.get("items"), list):
+        return manifest["items"]
+    if isinstance(manifest, list):
+        return manifest
+    raise ValueError('Manifest must be {"items": [...]} or a JSON list')
+
+
+def _extract_manifest_article(
+    item: dict[str, Any],
+    *,
+    timeout: int,
+    min_words: int,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Extract a url/content manifest item into a normalized article dict.
+
+    Returns (article_dict, skip_reason, error_reason).
+    """
+    kind = str(item.get("kind") or "").strip().lower()
+    if kind == "url":
+        url = str(item.get("url") or "").strip()
+        if not url:
+            return None, None, "Missing required field 'url'"
+        article, fetch_err = fetch_url_article(url, timeout=timeout)
+        if fetch_err or article is None:
+            return None, fetch_err or "Failed to extract article", None
+        word_count = article["word_count"]
+        plain = article["plain_text"]
+        if min_words > 0 and word_count < min_words:
+            paywall_hit = any(p.search(plain) for p in PAYWALL_PATTERNS)
+            reason = (
+                f"Likely login wall/bot block ({word_count} words < {min_words} minimum)"
+                if paywall_hit
+                else f"Too short for long-form ({word_count} words < {min_words} minimum)"
+            )
+            return None, reason, None
+        return {
+            "kind": "url",
+            "title": str(item.get("title") or article["title"]).strip(),
+            "author": str(item.get("author") or article["author"]).strip(),
+            "date": str(item.get("date") or article["date"]).strip(),
+            "source": str(item.get("source") or article["source"]).strip(),
+            "url": url,
+            "body_xhtml": article["body_xhtml"],
+            "word_count": word_count,
+        }, None, None
+
+    if kind == "content":
+        title = str(item.get("title") or "").strip()
+        if not title:
+            return None, None, "Missing required field 'title'"
+        if item.get("body_file"):
+            body_raw = Path(item["body_file"]).read_text(encoding="utf-8")
+        elif item.get("body") is not None:
+            body_raw = str(item["body"])
+        else:
+            return None, None, "Missing 'body' or 'body_file'"
+
+        fmt = str(item.get("format") or "html").strip().lower()
+        if fmt == "html":
+            body_xhtml, word_count = sanitize_html_fragment(body_raw, base_url=item.get("url"))
+        elif fmt in {"markdown", "md"}:
+            body_xhtml, word_count = markdown_to_xhtml(body_raw)
+        elif fmt in {"text", "txt", "plain"}:
+            body_xhtml, word_count = plain_text_to_xhtml(body_raw)
+        else:
+            return None, None, f"Unsupported format: {fmt!r}"
+
+        if not body_xhtml.strip():
+            return None, "Empty body after conversion", None
+
+        return {
+            "kind": "content",
+            "title": title,
+            "author": str(item.get("author") or "").strip(),
+            "date": str(item.get("date") or "").strip(),
+            "source": str(item.get("source") or "").strip(),
+            "url": str(item.get("url") or "").strip(),
+            "body_xhtml": body_xhtml,
+            "word_count": word_count,
+        }, None, None
+
+    return None, None, f"Unsupported manifest kind: {kind!r}"
+
+
 def cmd_convert(args: argparse.Namespace) -> int:
     _ensure_dependencies(require_requests=False)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    inputs = list(args.inputs or [])
+    if not inputs and not args.manifest:
+        raise SystemExit("Error: provide at least one URL/file input or --manifest")
+
+    newspaper_mode = bool(args.newspaper)
+    include_cover = not bool(args.no_cover)
+
     converted: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
     used_paths: set[Path] = set()
-    single_input = len(args.inputs) == 1
+    newspaper_articles: list[dict[str, Any]] = []
+    single_input = (not newspaper_mode) and len(inputs) == 1 and not args.manifest
 
-    for raw in args.inputs:
+    for raw in inputs:
         is_url = raw.lower().startswith(("http://", "https://"))
         try:
             if is_url:
@@ -1074,8 +2199,20 @@ def cmd_convert(args: argparse.Namespace) -> int:
 
                 title = (args.title if (single_input and args.title) else "") or article["title"] or "Untitled"
                 author = args.author or article["author"]
-                date = args.date or article["date"]
+                date = ("" if newspaper_mode else args.date) or article["date"]
                 source = args.source or article["source"]
+                if newspaper_mode:
+                    newspaper_articles.append({
+                        "title": title,
+                        "author": author,
+                        "source": source,
+                        "date": date,
+                        "url": raw,
+                        "body_xhtml": article["body_xhtml"],
+                        "word_count": word_count,
+                    })
+                    continue
+
                 epub_path = unique_epub_path(out_dir, title, used_paths, overwrite=args.overwrite)
                 build_epub(
                     epub_path,
@@ -1087,6 +2224,8 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     url=raw,
                     identifier=normalize_url(raw),
                     language=args.language,
+                    word_count=word_count,
+                    include_cover=include_cover,
                 )
                 converted.append({
                     "input": raw,
@@ -1104,6 +2243,12 @@ def cmd_convert(args: argparse.Namespace) -> int:
 
             ext = src_path.suffix.lower()
             if ext == ".epub":
+                if newspaper_mode:
+                    errors.append({
+                        "input": raw,
+                        "error": "Existing .epub files cannot be merged into a --newspaper Daily Edition",
+                    })
+                    continue
                 err = validate_existing_epub(src_path)
                 if err:
                     errors.append({"input": raw, "error": err})
@@ -1134,7 +2279,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     continue
                 title = (args.title if (single_input and args.title) else "") or article["title"] or src_path.stem
                 author = args.author or article["author"]
-                date = args.date or article["date"]
+                date = ("" if newspaper_mode else args.date) or article["date"]
                 source = args.source or article["source"]
                 kind = "html"
 
@@ -1160,7 +2305,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     or src_path.stem
                 )
                 author = args.author or fm.get("author", "")
-                date = args.date or fm.get("date", "")
+                date = ("" if newspaper_mode else args.date) or fm.get("date", "")
                 source = args.source or fm.get("source", "")
                 kind = "markdown"
 
@@ -1171,7 +2316,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     continue
                 title = (args.title if (single_input and args.title) else "") or src_path.stem
                 author = args.author or ""
-                date = args.date or ""
+                date = "" if newspaper_mode else args.date
                 source = args.source or ""
                 kind = "text"
 
@@ -1185,6 +2330,18 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 })
                 continue
 
+            if newspaper_mode:
+                newspaper_articles.append({
+                    "title": title,
+                    "author": author,
+                    "source": source,
+                    "date": date,
+                    "url": "",
+                    "body_xhtml": body_xhtml,
+                    "word_count": word_count,
+                })
+                continue
+
             epub_path = unique_epub_path(out_dir, title, used_paths, overwrite=args.overwrite)
             build_epub(
                 epub_path,
@@ -1194,6 +2351,8 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 source=source,
                 date=date,
                 language=args.language,
+                word_count=word_count,
+                include_cover=include_cover,
             )
             converted.append({
                 "input": raw,
@@ -1208,6 +2367,81 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 "input": raw,
                 "error": f"{exc.__class__.__name__}: {exc}",
             })
+
+    if args.manifest:
+        try:
+            candidates = _load_manifest_items(args.manifest)
+        except Exception as exc:
+            errors.append({"input": args.manifest, "error": f"{exc.__class__.__name__}: {exc}"})
+            candidates = []
+
+        for idx, item in enumerate(candidates):
+            if not isinstance(item, dict):
+                errors.append({"input": f"manifest[{idx}]", "error": "Manifest entry must be a JSON object"})
+                continue
+            try:
+                art, skip_reason, err_reason = _extract_manifest_article(
+                    item, timeout=args.timeout, min_words=args.min_words
+                )
+                if err_reason or skip_reason or art is None:
+                    errors.append({
+                        "input": item.get("url") or item.get("title") or f"manifest[{idx}]",
+                        "error": err_reason or skip_reason or "Failed to extract item",
+                    })
+                    continue
+                if newspaper_mode:
+                    newspaper_articles.append(art)
+                else:
+                    epub_path = unique_epub_path(out_dir, art["title"], used_paths, overwrite=args.overwrite)
+                    build_epub(
+                        epub_path,
+                        art["title"],
+                        art["body_xhtml"],
+                        author=art["author"],
+                        source=art["source"],
+                        date=art["date"],
+                        url=art["url"],
+                        identifier=normalize_url(art["url"]) if art["url"] else "",
+                        language=args.language,
+                        word_count=art["word_count"],
+                        include_cover=include_cover,
+                    )
+                    converted.append({
+                        "input": item.get("url") or item.get("title") or f"manifest[{idx}]",
+                        "epub_path": str(epub_path),
+                        "title": art["title"],
+                        "kind": art["kind"],
+                        "word_count": art["word_count"],
+                    })
+            except Exception as exc:
+                errors.append({
+                    "input": item.get("url") or item.get("title") or f"manifest[{idx}]",
+                    "error": f"{exc.__class__.__name__}: {exc}",
+                })
+
+    if newspaper_mode and newspaper_articles:
+        masthead = args.title.strip() if args.title and args.title.strip() else "The Daily Edition"
+        edition_date = (args.date or datetime.now().strftime("%Y-%m-%d")).strip()
+        filename_title = f"{masthead} - {edition_date}" if edition_date else masthead
+        epub_path = unique_epub_path(out_dir, filename_title, used_paths, overwrite=args.overwrite)
+        build_newspaper_epub(
+            epub_path,
+            newspaper_articles,
+            title=masthead,
+            date=edition_date,
+            language=args.language,
+            include_cover=include_cover,
+        )
+        total_words = sum(int(a.get("word_count") or 0) for a in newspaper_articles)
+        converted.append({
+            "epub_path": str(epub_path),
+            "title": f"{masthead} — {edition_date}" if edition_date else masthead,
+            "kind": "newspaper",
+            "date": edition_date,
+            "story_count": len(newspaper_articles),
+            "word_count": total_words,
+            "stories": [a["title"] for a in newspaper_articles],
+        })
 
     print(json.dumps({"converted": converted, "errors": errors}, ensure_ascii=False))
     return 0 if not errors else 1
@@ -1285,21 +2519,14 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
     sent_data = load_sent(state_file, create_if_missing=False)
     index = SentIndex(sent_data["items"])
+    candidates = _load_manifest_items(args.manifest)
 
-    if args.manifest == "-":
-        manifest = json.load(sys.stdin)
-    else:
-        with Path(args.manifest).open("r", encoding="utf-8") as fh:
-            manifest = json.load(fh)
-
-    if isinstance(manifest, dict) and isinstance(manifest.get("items"), list):
-        candidates = manifest["items"]
-    elif isinstance(manifest, list):
-        candidates = manifest
-    else:
-        raise ValueError('Manifest must be {"items": [...]} or a JSON list')
+    newspaper_mode = bool(getattr(args, "newspaper", None))
+    include_cover = not bool(getattr(args, "no_cover", None))
 
     ready: list[dict[str, Any]] = []
+    record_items: list[dict[str, Any]] = []
+    newspaper_articles: list[dict[str, Any]] = []
     skipped_duplicate: list[dict[str, Any]] = []
     skipped_unreadable: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
@@ -1329,126 +2556,64 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             continue
 
         try:
-            if kind == "url":
-                url = str(item.get("url") or "").strip()
-                if not url:
-                    errors.append({"index": idx, "kind": kind, "error": "Missing required field 'url'"})
-                    continue
-
-                article, fetch_err = fetch_url_article(url, timeout=args.timeout)
-                if fetch_err or article is None:
-                    skipped_unreadable.append({
-                        "url": url,
-                        "title": item.get("title") or "",
-                        "reason": fetch_err or "Failed to extract article",
-                    })
-                    continue
-
-                word_count = article["word_count"]
-                plain = article["plain_text"]
-                if word_count < args.min_words:
-                    paywall_hit = any(p.search(plain) for p in PAYWALL_PATTERNS)
-                    reason = (
-                        f"Likely login wall/bot block ({word_count} words < {args.min_words} minimum)"
-                        if paywall_hit
-                        else f"Too short for long-form ({word_count} words < {args.min_words} minimum)"
-                    )
-                    skipped_unreadable.append({
-                        "url": url,
-                        "title": item.get("title") or article["title"],
-                        "reason": reason,
-                    })
-                    continue
-
-                title = str(item.get("title") or article["title"]).strip()
-                author = str(item.get("author") or article["author"]).strip()
-                date = str(item.get("date") or article["date"]).strip()
-                source = str(item.get("source") or article["source"]).strip()
-                epub_path = unique_epub_path(out_dir, title, used_paths)
-                ident = (
-                    f"bookmark-{item['bookmark_id']}"
-                    if item.get("bookmark_id")
-                    else normalize_url(url)
+            if kind in {"url", "content"}:
+                art, skip_reason, err_reason = _extract_manifest_article(
+                    item, timeout=args.timeout, min_words=args.min_words
                 )
-                build_epub(
-                    epub_path,
-                    title,
-                    article["body_xhtml"],
-                    author=author,
-                    source=source,
-                    date=date,
-                    url=url,
-                    identifier=ident,
-                    language=args.language,
-                )
-                meta = _build_record_metadata(item, title)
-                index.add(meta)
-                ready.append({
-                    "epub_path": str(epub_path),
-                    "title": title,
-                    "kind": "url",
-                    "word_count": word_count,
-                    "metadata": meta,
-                })
-
-            elif kind == "content":
-                title = str(item.get("title") or "").strip()
-                if not title:
-                    errors.append({"index": idx, "kind": kind, "error": "Missing required field 'title'"})
+                if err_reason:
+                    err_entry: dict[str, Any] = {"index": idx, "kind": kind, "error": err_reason}
+                    if item.get("title"):
+                        err_entry["title"] = item.get("title")
+                    errors.append(err_entry)
                     continue
-                if item.get("body_file"):
-                    body_raw = Path(item["body_file"]).read_text(encoding="utf-8")
-                elif item.get("body") is not None:
-                    body_raw = str(item["body"])
-                else:
-                    errors.append({"index": idx, "kind": kind, "title": title, "error": "Missing 'body' or 'body_file'"})
-                    continue
-
-                fmt = str(item.get("format") or "html").strip().lower()
-                if fmt == "html":
-                    body_xhtml, word_count = sanitize_html_fragment(body_raw, base_url=item.get("url"))
-                elif fmt in {"markdown", "md"}:
-                    body_xhtml, word_count = markdown_to_xhtml(body_raw)
-                elif fmt in {"text", "txt", "plain"}:
-                    body_xhtml, word_count = plain_text_to_xhtml(body_raw)
-                else:
-                    errors.append({"index": idx, "kind": kind, "title": title, "error": f"Unsupported format: {fmt!r}"})
-                    continue
-
-                if not body_xhtml.strip():
+                if skip_reason or art is None:
                     skipped_unreadable.append({
                         "url": item.get("url") or "",
-                        "title": title,
-                        "reason": "Empty body after conversion",
+                        "title": item.get("title") or "",
+                        "reason": skip_reason or "Failed to extract article",
                     })
                     continue
 
-                epub_path = unique_epub_path(out_dir, title, used_paths)
-                ident = (
-                    f"bookmark-{item['bookmark_id']}"
-                    if item.get("bookmark_id")
-                    else (normalize_url(item.get("url")) or f"urn:uuid:{uuid.uuid4()}")
-                )
-                build_epub(
-                    epub_path,
-                    title,
-                    body_xhtml,
-                    author=str(item.get("author") or "").strip(),
-                    source=str(item.get("source") or "").strip(),
-                    date=str(item.get("date") or "").strip(),
-                    url=str(item.get("url") or "").strip(),
-                    identifier=ident,
-                    language=args.language,
-                )
-                meta = _build_record_metadata(item, title)
+                meta = _build_record_metadata(item, art["title"])
                 index.add(meta)
-                ready.append({
-                    "epub_path": str(epub_path),
-                    "title": title,
-                    "kind": "content",
-                    "word_count": word_count,
-                    "metadata": meta,
-                })
+
+                if newspaper_mode:
+                    newspaper_articles.append(art)
+                    record_items.append({
+                        "title": art["title"],
+                        "kind": kind,
+                        "word_count": art["word_count"],
+                        "metadata": meta,
+                    })
+                else:
+                    epub_path = unique_epub_path(out_dir, art["title"], used_paths)
+                    ident = (
+                        f"bookmark-{item['bookmark_id']}"
+                        if item.get("bookmark_id")
+                        else (normalize_url(art["url"]) if art["url"] else f"urn:uuid:{uuid.uuid4()}")
+                    )
+                    build_epub(
+                        epub_path,
+                        art["title"],
+                        art["body_xhtml"],
+                        author=art["author"],
+                        source=art["source"],
+                        date=art["date"],
+                        url=art["url"],
+                        identifier=ident,
+                        language=args.language,
+                        word_count=art["word_count"],
+                        include_cover=include_cover,
+                    )
+                    entry = {
+                        "epub_path": str(epub_path),
+                        "title": art["title"],
+                        "kind": kind,
+                        "word_count": art["word_count"],
+                        "metadata": meta,
+                    }
+                    ready.append(entry)
+                    record_items.append(entry)
 
             elif kind == "epub":
                 src_raw = str(item.get("epub_path") or "").strip()
@@ -1472,13 +2637,15 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
                 meta = _build_record_metadata(item, title)
                 index.add(meta)
-                ready.append({
+                entry = {
                     "epub_path": str(dest_path),
                     "title": title,
                     "kind": "epub",
                     "word_count": None,
                     "metadata": meta,
-                })
+                }
+                ready.append(entry)
+                record_items.append(entry)
 
         except Exception as exc:
             errors.append({
@@ -1489,8 +2656,32 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                 "error": f"{exc.__class__.__name__}: {exc}",
             })
 
+    if newspaper_mode and newspaper_articles:
+        masthead = (getattr(args, "title", "") or "").strip() or "The Daily Edition"
+        edition_date = (getattr(args, "date", "") or datetime.now().strftime("%Y-%m-%d")).strip()
+        filename_title = f"{masthead} - {edition_date}" if edition_date else masthead
+        epub_path = unique_epub_path(out_dir, filename_title, used_paths)
+        build_newspaper_epub(
+            epub_path,
+            newspaper_articles,
+            title=masthead,
+            date=edition_date,
+            language=args.language,
+            include_cover=include_cover,
+        )
+        total_words = sum(int(a.get("word_count") or 0) for a in newspaper_articles)
+        ready.insert(0, {
+            "epub_path": str(epub_path),
+            "title": f"{masthead} — {edition_date}" if edition_date else masthead,
+            "kind": "newspaper",
+            "date": edition_date,
+            "story_count": len(newspaper_articles),
+            "word_count": total_words,
+            "stories": [a["title"] for a in newspaper_articles],
+        })
+
     prepared_path = out_dir / "prepared.json"
-    atomic_write_json(prepared_path, {"items": ready})
+    atomic_write_json(prepared_path, {"items": record_items})
 
     summary = {
         "ready": ready,
@@ -1578,9 +2769,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_conv.add_argument(
         "inputs",
-        nargs="+",
+        nargs="*",
         metavar="URL_OR_FILE",
         help="One or more web URLs or local file paths (.html, .htm, .md, .txt, .epub)",
+    )
+    p_conv.add_argument(
+        "--manifest",
+        default="",
+        help="Optional JSON manifest file (or '-' for stdin) of url/content items to convert",
     )
     p_conv.add_argument(
         "--out",
@@ -1589,10 +2785,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_OUT_DIR),
         help="Output directory for generated EPUB files (default: ./out)",
     )
-    p_conv.add_argument("--title", default="", help="Override document title (applies to single input)")
+    p_conv.add_argument(
+        "--newspaper",
+        action="store_true",
+        help="Bundle all converted articles into a single newspaper-style Daily Edition EPUB",
+    )
+    p_conv.add_argument(
+        "--no-cover",
+        action="store_true",
+        help="Omit the generated monochrome e-ink cover page",
+    )
+    p_conv.add_argument(
+        "--title",
+        default="",
+        help="Override document title (single input) or Daily Edition masthead (--newspaper)",
+    )
     p_conv.add_argument("--author", default="", help="Override document author")
     p_conv.add_argument("--source", default="", help="Override source/publication name")
-    p_conv.add_argument("--date", default="", help="Override publication date (e.g. YYYY-MM-DD)")
+    p_conv.add_argument("--date", default="", help="Override publication or edition date (e.g. YYYY-MM-DD)")
     p_conv.add_argument("--language", default="en", help="EPUB language tag (default: en)")
     p_conv.add_argument(
         "--min-words",
@@ -1631,6 +2841,26 @@ def build_parser() -> argparse.ArgumentParser:
         dest="state_file",
         default=str(DEFAULT_STATE_FILE),
         help="Path to state JSON file (default: ./sent.json)",
+    )
+    p_prep.add_argument(
+        "--newspaper",
+        action="store_true",
+        help="Bundle deduplicated articles into a single newspaper-style Daily Edition EPUB",
+    )
+    p_prep.add_argument(
+        "--title",
+        default="",
+        help="Daily Edition masthead when using --newspaper (default: The Daily Edition)",
+    )
+    p_prep.add_argument(
+        "--date",
+        default="",
+        help="Daily Edition date YYYY-MM-DD when using --newspaper (default: today)",
+    )
+    p_prep.add_argument(
+        "--no-cover",
+        action="store_true",
+        help="Omit the generated monochrome e-ink cover page",
     )
     p_prep.add_argument("--language", default="en", help="EPUB language tag (default: en)")
     p_prep.add_argument("--min-words", type=int, default=250, help="Minimum words for url articles (default: 250)")
