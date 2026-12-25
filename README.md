@@ -145,6 +145,15 @@ Every book with at least one highlight or note gets one Markdown file, named aft
 
 Automatic sync runs on Wi-Fi connect, resume, and book close, at most once per `min_sync_interval_sec` (default 1800). If the device is offline, automatic sync skips quietly and waits for Wi-Fi. It does not open the "Connecting to Wi-Fi" dialog.
 
+### Recommended KOReader Wi-Fi settings for hands-free Auto-sync
+
+KOReader drops Wi-Fi when the device sleeps and, by default, leaves it off on wake. Auto-sync never turns Wi-Fi on itself, so it sees the device as offline until Wi-Fi is back. Two settings under **Top menu → ⚙️ (Settings) → Network** fix that:
+
+1. **Restore Wi-Fi connection on resume** → **On**. KOReader reconnects on wake and Auto-sync runs by itself. This only works if Wi-Fi was on when you last used KOReader and you did not turn it off by hand. To save battery, also turn on **Disable Wi-Fi connection when inactive**, which switches Wi-Fi off after about 5 minutes or more without network activity (KOReader warns that this is unreliable on Kindle).
+2. **Action when Wi-Fi is off** → **Turn on** (instead of **Prompt**). **Sync now** then connects without the "Do you want to turn on Wi-Fi?" dialog.
+
+Labels are from KOReader v2026.07.1 and vary slightly between versions. Entries your device does not support are hidden; **Restore Wi-Fi connection on resume** exists on Kindle and Kobo, not on Android or PocketBook.
+
 ### One-tap sync via Gesture Manager
 
 The plugin registers a KOReader Dispatcher action named **GitHub Sync: Sync now** (`githubsync_sync_now`), so you can trigger a manual sync from anywhere without opening the menu:

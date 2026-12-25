@@ -155,6 +155,17 @@ If the e-reader is not connected yet, give the user the exact target paths for t
    - **Highlights & notes:** each book's highlights and notes land in `notes/<book>.md` a few seconds after saving one, or once Wi-Fi is back. To verify, highlight a sentence in a synced book, wait about 10 seconds, and check `notes/` on GitHub. This needs **Contents: Read and write**. Turn it off via **Settings → Sync highlights & notes** or **Auto-sync notes on save**.
    - **One-tap sync gesture (optional):** open **Top menu → Taps and gestures → Gesture manager**, choose a corner tap or swipe, and assign **General → GitHub Sync: Sync now**.
 
+### Recommended KOReader Wi-Fi settings for hands-free Auto-sync
+
+Walk the user through these after the first successful sync.
+
+KOReader drops Wi-Fi when the device sleeps and, by default, leaves it off on wake. Auto-sync never turns Wi-Fi on itself, so it sees the device as offline until Wi-Fi is back. Two settings under **Top menu → ⚙️ (Settings) → Network** fix that:
+
+1. **Restore Wi-Fi connection on resume** → **On**. KOReader reconnects on wake and Auto-sync runs by itself. This only works if Wi-Fi was on when you last used KOReader and you did not turn it off by hand. To save battery, also turn on **Disable Wi-Fi connection when inactive**, which switches Wi-Fi off after about 5 minutes or more without network activity (KOReader warns that this is unreliable on Kindle).
+2. **Action when Wi-Fi is off** → **Turn on** (instead of **Prompt**). **Sync now** then connects without the "Do you want to turn on Wi-Fi?" dialog.
+
+Labels are from KOReader v2026.07.1 and vary slightly between versions. Entries your device does not support are hidden; **Restore Wi-Fi connection on resume** exists on Kindle and Kobo, not on Android or PocketBook.
+
 ## Convert articles & documents to EPUB (`scripts/to_epub.py`)
 
 This skill bundles a standalone EPUB 3 converter at `scripts/to_epub.py` so you can turn web articles, newsletters, HTML, Markdown, or plain text into clean e-ink EPUBs and drop them straight into `epubs/` in the user's reading repo — both during initial setup (to seed a first book) and for ongoing reading pipelines.
@@ -263,7 +274,7 @@ Share these optional enhancements with the user once syncing works:
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
 | **GitHub Sync** missing from **Tools** menu | Wrong folder nesting (e.g. `plugins/githubsync.koplugin/githubsync.koplugin/`) | Ensure `<plugins>/githubsync.koplugin/_meta.lua` exists and restart KOReader. |
-| Sync skipped or fails immediately | Device Wi-Fi is off | Turn on Wi-Fi on the e-reader and run **Tools → GitHub Sync → Sync now**. |
+| Sync skipped or fails immediately | Device Wi-Fi is off | Turn on Wi-Fi on the e-reader and run **Tools → GitHub Sync → Sync now**. To avoid this, apply the recommended Wi-Fi settings in Step 6. |
 | No repositories shown in **Select repository** | GitHub App not installed on the reading repo | Open [https://github.com/apps/koreader-github-sync](https://github.com/apps/koreader-github-sync) → **Install** → **Only select repositories** → `<owner>/<repo>`, then retry **Select repository**. |
 | `404 Not Found` on a private repo | GitHub App is not installed on `<owner>/<repo>` yet (Device Flow), PAT lacks access, or `owner`/`repo` has a typo | For Device Flow, install the app on `<owner>/<repo>` at [https://github.com/apps/koreader-github-sync](https://github.com/apps/koreader-github-sync) (**Only select repositories**). For PAT, verify the token has **Contents: Read and write** on `<owner>/<repo>`. |
 | `403 Forbidden` when uploading notes or highlights, or archiving | Token only has read-only access | Ensure the GitHub App or fine-grained PAT has **Contents: Read and write**. After changing a GitHub App, accept the new permission on its installation page and sign in again on the device. Then run **Sync now**, which also re-enables auto-sync of notes. |
