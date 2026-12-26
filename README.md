@@ -128,20 +128,32 @@ To keep a finished book on the reader, set `archive_on_read = false` or turn off
 
 ## Highlights & notes (`notes/`)
 
-Every book with at least one highlight or note gets one Markdown file, named after the EPUB: `epubs/2026-12-25 — The Daily Edition.epub` becomes `notes/2026-12-25 — The Daily Edition.md`. Subfolders are kept. Watch the folder with a script, an agent, or a GitHub Action (`on: push: paths: ["notes/**"]`).
+Every book with at least one highlight or note gets one Markdown file, named after the EPUB: `epubs/2026-12-25 — The Daily Edition.epub` becomes `notes/2026-12-25 — The Daily Edition.md`. Subfolders are kept. Watch the folder with a script, an agent, or a GitHub Action (`on: push: paths: ["notes/**"]`) to turn e-reader notes into PRs, tasks, or summaries automatically.
+
+<table>
+  <tr>
+    <td align="center" width="38%">
+      <img src="docs/images/koreader-note-sync.png" alt="KOReader Edit note dialog with an AI-agent instruction over a highlighted article passage" width="240" /><br />
+      <sub>Type a note on the e-reader — pushed to <code>notes/</code> ~5s after saving</sub>
+    </td>
+    <td width="62%" valign="top">
 
 ```markdown
-# Atomic Habits
+# 2026-12-26 — The Daily Edition
 
-- **Author:** James Clear
-- **File:** Atomic Habits.epub
+- **Author:** Daily Edition
+- **File:** 2026-12-26 — The Daily Edition.epub
 
-## The Fundamentals · Page 189 · 2025-01-30 16:52:58
+## 04 · Here's How We're Scaling the Forward Deployed Engineer Model · Page 54 · 2026-12-26 07:25:46
 
-> You do not rise to the level of your goals. You fall to the level of your systems.
+> When I joined PostHog's Forward Deployed Engineering team four months ago, a well-meaning friend told me: "Are you sure? The FDE model doesn't scale."
 
-**Note:** Remember this on hard days.
+**Note:** Summarize this and open a PR against our handbook. Also create a Linear task to review it next week.
 ```
+
+    </td>
+  </tr>
+</table>
 
 - **On save:** about 5 seconds after you add, edit, or delete a highlight or note, the plugin pushes that book's file. It waits while a dialog or the keyboard is open. The upload itself can pause the page for a moment.
 - **Offline:** nothing happens and nothing pops up. The notes go out when Wi-Fi connects or with the next sync.
