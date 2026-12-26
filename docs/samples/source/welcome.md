@@ -12,7 +12,7 @@ This sample edition was written for the githubsync.koplugin repository. It exist
 
 The idea is small. A GitHub repository that you own holds a folder called epubs. KOReader mirrors that folder onto the device. Anything that can commit a file to the repository, whether that is you, a script, or an assistant on a schedule, can put something on your reading list.
 
-There is no service in the middle to sign up for and no server to keep running. The repository is the queue. Adding a book is a commit, removing it is another, and the history shows what arrived and when.
+The repository is the queue. Adding a book is a commit, removing it is another, and the history shows what arrived and when.
 
 That also means the sending side can be as simple or as elaborate as you like. You might drag one EPUB into the folder from a browser once a week. You might run the converter over a handful of bookmarked links on a Friday. Or you might let an agent assemble a small newspaper every morning from the feeds you actually care about.
 

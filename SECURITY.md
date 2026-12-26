@@ -11,7 +11,7 @@ We will acknowledge your report and work on a fix before public disclosure.
 
 ## Authentication, token hygiene, and least privilege
 
-`githubsync.koplugin` communicates directly with the GitHub API from the e-reader with no intermediary server. It supports two authentication methods:
+`githubsync.koplugin` communicates directly with the GitHub API from the e-reader. It supports two authentication methods:
 
 ### 1. GitHub App Device Flow (recommended)
 
