@@ -12,6 +12,8 @@ Point KOReader at a private GitHub repository you own, drop EPUBs or AI-compiled
 
 > **Try it on your e-reader right now:** [Download the sample Daily Edition EPUB (`docs/samples/sample-daily-edition.epub`)](docs/samples/sample-daily-edition.epub) — 5 public X Articles, 17 e-ink diagrams, broadsheet cover, clickable Front Page, Editor's Note, and per-story TL;DR boxes.
 
+Screenshots in this README come from the official KOReader v2026.07.1 **Linux build**, run headless with demo data, not from a physical e-reader; the device frames are drawn. Fonts and layout can differ on your device.
+
 ## Features
 
 - **Two-way GitHub EPUB sync with Git blob SHA diffing** — downloads only new or changed `.epub` files from `epubs/` directly over the GitHub API (no self-hosted server).
@@ -130,13 +132,12 @@ To keep a finished book on the reader, set `archive_on_read = false` or turn off
 
 Every book with at least one highlight or note gets one Markdown file, named after the EPUB: `epubs/2026-12-25 — The Daily Edition.epub` becomes `notes/2026-12-25 — The Daily Edition.md`. Subfolders are kept. Watch the folder with a script, an agent, or a GitHub Action (`on: push: paths: ["notes/**"]`) to turn e-reader notes into PRs, tasks, or summaries automatically.
 
-<table>
-  <tr>
-    <td align="center" width="38%">
-      <img src="docs/images/koreader-note-sync.png" alt="KOReader Edit note dialog with an AI-agent instruction over a highlighted article passage" width="240" /><br />
-      <sub>Type a note on the e-reader — pushed to <code>notes/</code> ~5s after saving</sub>
-    </td>
-    <td width="62%" valign="top">
+<p align="center">
+  <img src="docs/images/koreader-note-sync.png" alt="KOReader Edit note dialog with an AI-agent instruction, open over a sample article" width="320" /><br />
+  <sub>Type a note on the e-reader. It is pushed to <code>notes/</code> about 5 seconds after saving.</sub>
+</p>
+
+The matching file in `notes/` looks like this:
 
 ```markdown
 # 2026-12-26 — The Daily Edition
@@ -150,10 +151,6 @@ Every book with at least one highlight or note gets one Markdown file, named aft
 
 **Note:** Summarize this and open a PR against our handbook. Also create a Linear task to review it next week.
 ```
-
-    </td>
-  </tr>
-</table>
 
 - **On save:** about 5 seconds after you add, edit, or delete a highlight or note, the plugin pushes that book's file. It waits while a dialog or the keyboard is open. The upload itself can pause the page for a moment.
 - **Offline:** nothing happens and nothing pops up. The notes go out when Wi-Fi connects or with the next sync.
@@ -172,8 +169,12 @@ Every book with at least one highlight or note gets one Markdown file, named aft
 - **Check for plugin update (vX.Y.Z)** — shows the installed version, manually checks GitHub for a newer one with an e-ink progress bar, and prompts to restart KOReader after updating
 - **Settings**
   - **Account & repository** — **Sign in with GitHub**, **Select repository** (switch your synced GitHub repository right on the e-reader), and **Sign out** (clears `githubsync_auth.json`)
-  - **Sync & folder settings** — auto-sync, auto-update plugin, archive finished books, mirror-delete, highlight backup, **Sync highlights & notes**, **Auto-sync notes on save**, stats backup, set/reset download folder
+  - **Auto-sync**, **Auto-update plugin**, **Archive finished books**, **Mirror delete**, **Back up highlights**, **Sync highlights & notes**, **Auto-sync notes on save**, **Back up reading stats**, **Set download folder**, **Reset download folder**
   - **Diagnostics** — **Test connection** (checks the token and repository), **Last sync status** (timestamp, result, repository, auth mode, installed plugin version, and last error), and **Reload config file**
+
+| Downloaded after **Sync now** | **Tools → GitHub Sync** | Settings (page 1) |
+| --- | --- | --- |
+| <img src="docs/images/synced-library.png" width="240" alt="KOReader file browser listing the downloaded sample Daily Edition"> | <img src="docs/images/menu.png" width="240" alt="GitHub Sync menu with Sync now, Check for plugin update and Settings"> | <img src="docs/images/settings.png" width="240" alt="GitHub Sync settings with sync and backup toggles"> |
 
 Automatic sync runs on Wi-Fi connect, resume, and book close, at most once per `min_sync_interval_sec` (default 1800). If the device is offline, automatic sync skips quietly and waits for Wi-Fi. It does not open the "Connecting to Wi-Fi" dialog.
 
@@ -238,6 +239,23 @@ python3 skills/install-githubsync/scripts/to_epub.py prepare \
   --rss https://example.com/feed.xml --since-hours 48 \
   --newspaper --out-dir ./out
 ```
+
+### Build a sample edition yourself
+
+[`docs/samples/daily-edition-sample.epub`](docs/samples/daily-edition-sample.epub) is a smaller three-story edition with original placeholder text. Copy it into your repository's `epubs/` folder to try a first sync. To rebuild it from [`docs/samples/source/`](docs/samples/source/) (install the converter's requirements and Pillow first, for the PNG cover):
+
+```sh
+python3 skills/install-githubsync/scripts/to_epub.py convert \
+  docs/samples/source/welcome.md docs/samples/source/notes.md docs/samples/source/evening.md \
+  --newspaper --title "The Daily Edition" --date 2026-12-26 --issue-number 1 \
+  --source "Sample content" --author "githubsync.koplugin" --no-images \
+  --editors-note "A sample issue with original text. It contains no real news and no personal data." \
+  --out ./out
+```
+
+| Cover | Front page |
+| --- | --- |
+| <img src="docs/images/sample-cover.png" width="240" alt="Generated newspaper cover of the placeholder sample edition"> | <img src="docs/images/sample-front-page.png" width="240" alt="Front page with an editor's note and three stories"> |
 
 ### Your own daily paper, on a schedule
 
@@ -305,7 +323,7 @@ Pair `githubsync.koplugin` with these plugins and built-in KOReader features for
 
 ## Automatic plugin updates
 
-When `auto_update = true` (the default), the plugin checks `plugin_repo` during sync (and on demand via **Tools → GitHub Sync → Check for plugin update**).
+When `auto_update = true` (the default), the plugin checks `plugin_repo` after a successful sync (and on demand via **Tools → GitHub Sync → Check for plugin update**).
 
 - **`update_channel = "releases"`** *(default)*: tracks the latest published GitHub Release tag (e.g. `v0.3.3`). If no release has been published yet, it skips cleanly without error.
 - **`update_channel = "main"`**: tracks the latest commit on `plugin_branch` for bleeding-edge updates.

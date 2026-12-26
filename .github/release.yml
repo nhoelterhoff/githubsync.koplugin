@@ -1,9 +1,11 @@
+# Categories for GitHub's generated release notes (used by --generate-notes).
 changelog:
   exclude:
     labels:
       - ignore-for-release
       - duplicate
       - invalid
+      - wontfix
   categories:
     - title: Features
       labels:
