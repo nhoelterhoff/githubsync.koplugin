@@ -8,6 +8,31 @@ Sync EPUBs and reading metadata with a GitHub repository you own. No self-hosted
 
 It is meant to be reused. Point it at your own private or public repo, drop books into `epubs/`, and let KOReader keep a local folder in sync.
 
+## Screenshots
+
+These are not photos or captures of an e-reader. They are screenshots from the official KOReader v2026.07.1 **Linux build**, run headless at 758×1024 against a local mock of the GitHub API, showing the [sample edition](#sample-edition). Fonts and layout can differ on your device.
+
+| Downloaded after **Sync now** | **Tools → GitHub Sync** |
+| --- | --- |
+| <img src="docs/images/synced-library.png" width="360" alt="KOReader file browser listing the downloaded sample Daily Edition"> | <img src="docs/images/menu.png" width="360" alt="GitHub Sync menu with Sync now, Check for plugin update and Settings"> |
+
+| Settings (page 1) | Sample cover | Front page |
+| --- | --- | --- |
+| <img src="docs/images/settings.png" width="240" alt="GitHub Sync settings with sync and backup toggles"> | <img src="docs/images/sample-cover.png" width="240" alt="Generated newspaper cover of the sample edition"> | <img src="docs/images/sample-front-page.png" width="240" alt="Front page with an editor's note and three stories"> |
+
+## Sample edition
+
+[`docs/samples/daily-edition-sample.epub`](docs/samples/daily-edition-sample.epub) is a three-story Daily Edition with original placeholder text. Copy it into your repository's `epubs/` folder to try a first sync. To rebuild it from [`docs/samples/source/`](docs/samples/source/) (install the converter's requirements and Pillow first, for the PNG cover):
+
+```sh
+python3 skills/install-githubsync/scripts/to_epub.py convert \
+  docs/samples/source/welcome.md docs/samples/source/notes.md docs/samples/source/evening.md \
+  --newspaper --title "The Daily Edition" --date 2026-12-26 --issue-number 1 \
+  --source "Sample content" --author "githubsync.koplugin" --no-images \
+  --editors-note "A sample issue with original text. It contains no real news and no personal data." \
+  --out ./out
+```
+
 ## What it does
 
 - Downloads new or changed `.epub` files from your repository into a local folder.
@@ -135,12 +160,12 @@ Every book with at least one highlight or note gets one Markdown file, named aft
 
 **Tools → GitHub Sync** (pinned to the top of Page 1 of the **Tools** menu)
 
-- **Sync now** *(shown once signed in & configured)* — manual sync with an e-ink progress bar, then a summary with any errors; refreshes the File Browser
+- **Sync now** *(shown once signed in & configured)* — manual sync with an e-ink progress bar; refreshes the File Browser. It finishes quietly when everything succeeds and shows a summary with the errors when something fails
 - **Sign in with GitHub** *(shown before setup)* — starts GitHub App Device Flow (shows code + scannable QR code, polls in the background, and opens the repository picker if no repo is configured yet)
 - **Check for plugin update (vX.Y.Z)** — shows the installed version, manually checks GitHub for a newer one with an e-ink progress bar, and prompts to restart KOReader after updating
 - **Settings**
   - **Account & repository** — **Sign in with GitHub**, **Select repository** (switch your synced GitHub repository right on the e-reader), and **Sign out** (clears `githubsync_auth.json`)
-  - **Sync & folder settings** — auto-sync, auto-update plugin, archive finished books, mirror-delete, highlight backup, **Sync highlights & notes**, **Auto-sync notes on save**, stats backup, set/reset download folder
+  - **Auto-sync**, **Auto-update plugin**, **Archive finished books**, **Mirror delete**, **Back up highlights**, **Sync highlights & notes**, **Auto-sync notes on save**, **Back up reading stats**, **Set download folder**, **Reset download folder**
   - **Diagnostics** — **Test connection** (checks the token and repository), **Last sync status** (timestamp, result, repository, auth mode, installed plugin version, and last error), and **Reload config file**
 
 Automatic sync runs on Wi-Fi connect, resume, and book close, at most once per `min_sync_interval_sec` (default 1800). If the device is offline, automatic sync skips quietly and waits for Wi-Fi. It does not open the "Connecting to Wi-Fi" dialog.
@@ -250,7 +275,7 @@ Pair `githubsync.koplugin` with these plugins and built-in KOReader features for
 
 ## Automatic plugin updates
 
-When `auto_update = true` (the default), the plugin checks `plugin_repo` during sync (and on demand via **Tools → GitHub Sync → Check for plugin update**).
+When `auto_update = true` (the default), the plugin checks `plugin_repo` after a successful sync (and on demand via **Tools → GitHub Sync → Check for plugin update**).
 
 - **`update_channel = "releases"`** *(default)*: tracks the latest published GitHub Release tag (e.g. `v0.1.0`). If no release has been published yet, it skips cleanly without error.
 - **`update_channel = "main"`**: tracks the latest commit on `plugin_branch` for bleeding-edge updates.
