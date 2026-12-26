@@ -2,19 +2,29 @@
 changelog:
   exclude:
     labels:
+      - ignore-for-release
       - duplicate
       - invalid
       - wontfix
   categories:
-    - title: New features
+    - title: Features
       labels:
         - enhancement
-    - title: Bug fixes
+        - feature
+        - feat
+    - title: Bug Fixes
       labels:
         - bug
+        - fix
     - title: Documentation
       labels:
         - documentation
-    - title: Other changes
+        - docs
+    - title: Maintenance
+      labels:
+        - chore
+        - ci
+        - dependencies
+    - title: Other Changes
       labels:
         - "*"

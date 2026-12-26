@@ -1,1 +1,0 @@
-../../install-githubsync/scripts/requirements.txt

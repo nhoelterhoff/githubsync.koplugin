@@ -67,5 +67,5 @@ This writes `dist/githubsync.koplugin.zip` with `githubsync.koplugin/` at the zi
 - Open PRs against `main` from a feature branch.
 - Keep changes focused and add unit tests in `tests/run.lua` for new behavior or bug fixes.
 - Ensure `lua5.4 tests/run.lua`, `luajit tests/run.lua`, `luacheck githubsync.koplugin tests`, and `sh scripts/package.sh` all pass locally.
-- Never commit real tokens or `githubsync_config.lua`.
-- Update `README.md`, `config.example.lua`, and `CHANGELOG.md` (`[Unreleased]`) when adding or changing user-facing features.
+- Never commit real tokens, `githubsync_config.lua`, or `githubsync_auth.json`.
+- Update `README.md` and `config.example.lua` when adding or changing user-facing features. Release notes are auto-generated on [GitHub Releases](https://github.com/nhoelterhoff/githubsync.koplugin/releases) from merged PRs.
