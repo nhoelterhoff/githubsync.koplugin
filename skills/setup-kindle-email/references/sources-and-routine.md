@@ -1,1 +1,0 @@
-../../install-githubsync/references/sources-and-routine.md

@@ -109,16 +109,15 @@ jobs:
       - name: Run Python unit tests
         run: python3 -m unittest discover -s tests -p "test_*.py" -v
 
-      - name: Install each skill on its own and run its script
+      - name: Install the skill on its own and run its script
         run: |
           git config --global --add safe.directory '*'
           git checkout -B skill-install-check
-          for skill in install-githubsync setup-kindle-email; do
-            dir=$(mktemp -d)
-            (cd "$dir" && npx --yes skills@1.12.2 add "file://$GITHUB_WORKSPACE" --skill "$skill" --agent claude-code --copy --yes)
-            python3 "$dir/.claude/skills/$skill/scripts/to_epub.py" fetch-rss --help > /dev/null
-            test -s "$dir/.claude/skills/$skill/references/sources-and-routine.md"
-          done
+          skill=install-githubsync
+          dir=$(mktemp -d)
+          (cd "$dir" && npx --yes skills@1.12.2 add "file://$GITHUB_WORKSPACE" --skill "$skill" --agent claude-code --copy --yes)
+          python3 "$dir/.claude/skills/$skill/scripts/to_epub.py" fetch-rss --help > /dev/null
+          test -s "$dir/.claude/skills/$skill/references/sources-and-routine.md"
 
   e2e-koreader:
     name: e2e-koreader
