@@ -86,6 +86,10 @@ jobs:
             echo "ERROR: skills/ must not be packaged inside plugin zip" >&2
             exit 1
           fi
+          if echo "$LISTING" | grep -q "^docs/\|/docs/\|\.epub$"; then
+            echo "ERROR: docs/ and sample EPUBs must not be packaged inside plugin zip" >&2
+            exit 1
+          fi
 
   test-skill:
     name: test-skill

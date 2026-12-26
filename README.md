@@ -4,23 +4,26 @@
 [![Latest Release](https://img.shields.io/github/v/release/nhoelterhoff/githubsync.koplugin)](https://github.com/nhoelterhoff/githubsync.koplugin/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Sync EPUBs and reading metadata with a GitHub repository you own. No self-hosted server is required: the plugin talks to the GitHub API from the reader.
+**Turn your Kindle into a daily AI-curated newspaper — with zero server.**
 
-It is meant to be reused. Point it at your own private or public repo, drop books into `epubs/`, and let KOReader keep a local folder in sync.
+Point KOReader at a private GitHub repository you own, drop EPUBs or AI-compiled Daily Editions into `epubs/`, and let your e-reader sync books, push highlights & notes back as Markdown, and archive finished reads automatically. Have a stock Kindle without KOReader? Use the bundled **Send-to-Kindle email** skill to get the exact same Daily Editions delivered to `@kindle.com`.
 
-## What it does
+![GitHub Sync for KOReader — Broadsheet Cover, Clickable Front Page, and Editorial Article with TL;DR rendered in KOReader](docs/images/hero.png)
 
-- Downloads new or changed `.epub` files from your repository into a local folder.
-- Skips files whose Git blob SHA has not changed.
-- Backs up highlights, bookmarks, and progress as Markdown plus the raw KOReader sidecar.
-- Keeps one clean Markdown file per book with your highlights and notes in `notes/`, pushed a few seconds after you save one.
-- Uploads `statistics.sqlite3` when reading stats change.
-- Archives finished books from `epubs/` to `archive/` instead of deleting them.
-- Optionally mirrors remote removals: if a book disappears from `epubs/`, the local copy is removed only after its highlights are backed up.
-- Signs in directly on the e-reader with **GitHub App Device Flow** (scannable QR code, automatic silent token refresh, and an in-KOReader repository picker) — or optionally uses a manual fine-grained PAT in `githubsync_config.lua`.
-- Automatically updates the plugin from GitHub on sync, validating every `.lua` file with `loadfile()` before swapping files and never touching `githubsync_config.lua` or `githubsync_auth.json`.
+> **Try it on your e-reader right now:** [Download the sample Daily Edition EPUB (`docs/samples/sample-daily-edition.epub`)](docs/samples/sample-daily-edition.epub) — 5 public X Articles, 17 e-ink diagrams, broadsheet cover, clickable Front Page, Editor's Note, and per-story TL;DR boxes.
 
-Unread and in-progress books stay on the device for as long as they remain in `epubs/` on GitHub.
+## Features
+
+- **Two-way GitHub EPUB sync with Git blob SHA diffing** — downloads only new or changed `.epub` files from `epubs/` directly over the GitHub API (no self-hosted server).
+- **Newspaper-style Daily Edition & Sunday Edition bundler (`to_epub.py`)** — turns web articles, X threads/articles, newsletters, Markdown, HTML, and RSS/Atom feeds into e-ink EPUB 3 editions with broadsheet covers, clickable Front Page index, boxed Editor's Note, per-story TL;DR callouts, embedded e-ink charts & diagrams, and both EPUB 3 + EPUB 2 chapter ticks on KOReader's progress bar.
+- **Automatic highlight & note push to `notes/` on save** — maintains one clean Markdown file per book in `notes/`, pushed ~5 seconds after you add, edit, or delete a highlight or note (and queued silently when offline). Also backs up full highlight exports (`highlights/`), raw KOReader sidecars (`metadata/`), and reading stats (`stats/statistics.sqlite3`).
+- **Safe archive-on-read & mirror-delete** — moves finished books from `epubs/` to `archive/` only *after* backing up highlights, notes, and metadata; optionally mirrors remote removals safely without ever deleting on API errors.
+- **QR-code GitHub App Device Flow sign-in** — scan a QR code on your phone to sign in directly on the e-reader with automatic silent token refresh and an in-KOReader repository picker (or use a manual fine-grained PAT in `githubsync_config.lua`).
+- **One-tap Gesture Manager shortcut** — registers **GitHub Sync: Sync now** (`githubsync_sync_now`) in KOReader's Dispatcher so you can bind any corner tap or swipe to sync.
+- **Native e-ink progress bar & quiet background sync** — crisp modal progress bar during manual syncs that finishes quietly on success (only showing a dialog if an error occurs) and refreshes the File Browser automatically.
+- **Built-in self-updater** — stages updates from GitHub Releases (or `main`), validates every `.lua` file with `loadfile()` before swapping, and never touches `githubsync_config.lua` or `githubsync_auth.json`.
+- **Send-to-Kindle email skill for stock Kindles** — no jailbreak or KOReader needed; deliver the same single articles and Daily Editions via Amazon's `@kindle.com` email (`to_epub.py send-kindle`).
+- **RSS / X / newsletter pipeline & multi-agent skills** — ready-to-use skills and scheduling guides for **Grok Bot**, **Claude Code**, **Codex**, **Langdock**, and **GitHub Actions**.
 
 ## Install with an AI agent
 
@@ -59,6 +62,23 @@ Agents automatically pick up [AGENTS.md](AGENTS.md) and [skills/install-githubsy
    - Once authorized, pick `<owner>/<repo>` directly in KOReader (unless you already prefilled `owner`/`repo` in `githubsync_config.lua`).
    - Tokens refresh silently in the background (`githubsync_auth.json`) — no PAT or USB config editing required.
 
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/images/koreader-tools-menu.png" alt="GitHub Sync pinned at the top of Page 1 of KOReader's Tools menu" width="240" /><br />
+      <sub>Pinned on Page 1 of <b>Tools</b></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/images/koreader-githubsync-menu.png" alt="GitHub Sync submenu in KOReader" width="240" /><br />
+      <sub><b>GitHub Sync</b> menu</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/images/koreader-signin-qr.png" alt="Sign in with GitHub QR code Device Flow dialog in KOReader" width="240" /><br />
+      <sub>QR-code <b>Sign in with GitHub</b></sub>
+    </td>
+  </tr>
+</table>
+
 ### Alternative: manual PAT or prefilled `githubsync_config.lua`
 
 - **Prefilled preferences + Device Flow:** Copy `config.example.lua` to `settings/githubsync_config.lua`, set `owner`, `repo`, `branch`, and any preferences (`min_sync_interval_sec`, `archive_on_read`, `download_dir`, etc.), and leave `token` empty/omitted. Then run **Sign in with GitHub** on the e-reader — it supplies the OAuth token automatically and uses your prefilled repository without prompting you to pick it again.
@@ -95,14 +115,14 @@ When you finish a book, KOReader writes that fact into the book's `.sdr/metadata
 
 On the next sync, if `archive_on_read` is enabled (the default), the plugin:
 
-1. Uploads the Markdown highlight export to `highlights/` and the raw sidecar to `metadata/`.
+1. Uploads the Markdown highlight export to `highlights/`, the clean notes file to `notes/`, and the raw sidecar to `metadata/`.
 2. Copies the EPUB to `archive/<filename>` on GitHub.
-3. Deletes `epubs/<filename>` on GitHub only after both backups succeed.
+3. Deletes `epubs/<filename>` on GitHub only after all backups succeed.
 4. Removes the local EPUB and its `.sdr` folder only after the remote delete succeeds.
 
 If any of those steps fails, that book is left untouched so nothing is lost. The next successful sync retries the archive.
 
-`mirror_delete` (default `true`) covers the other direction: if a file is already gone from `epubs/` — archived by another device, or moved by hand — the plugin backs up local highlights and metadata, then removes the local copy.
+`mirror_delete` (default `true`) covers the other direction: if a file is already gone from `epubs/` — archived by another device, or moved by hand — the plugin backs up local highlights, notes, and metadata, then removes the local copy.
 
 To keep a finished book on the reader, set `archive_on_read = false` or turn off **Archive finished books** in the Settings menu.
 
@@ -135,7 +155,7 @@ Every book with at least one highlight or note gets one Markdown file, named aft
 
 **Tools → GitHub Sync** (pinned to the top of Page 1 of the **Tools** menu)
 
-- **Sync now** *(shown once signed in & configured)* — manual sync with an e-ink progress bar, then a summary with any errors; refreshes the File Browser
+- **Sync now** *(shown once signed in & configured)* — manual sync with a native e-ink progress bar; refreshes the File Browser and finishes quietly on success (errors still show a dialog)
 - **Sign in with GitHub** *(shown before setup)* — starts GitHub App Device Flow (shows code + scannable QR code, polls in the background, and opens the repository picker if no repo is configured yet)
 - **Check for plugin update (vX.Y.Z)** — shows the installed version, manually checks GitHub for a newer one with an e-ink progress bar, and prompts to restart KOReader after updating
 - **Settings**
@@ -164,7 +184,30 @@ The plugin registers a KOReader Dispatcher action named **GitHub Sync: Sync now*
 
 ## Newspaper Daily Editions & e-ink covers (`to_epub.py`)
 
-The bundled converter at [`skills/install-githubsync/scripts/to_epub.py`](skills/install-githubsync/scripts/to_epub.py) turns web articles, HTML, Markdown, and plain text into clean e-ink EPUB 3 files with crisp black-and-white covers (high-contrast SVG out of the box, or grayscale PNG when Pillow is installed) and newspaper/editorial typography:
+The bundled converter at [`skills/install-githubsync/scripts/to_epub.py`](skills/install-githubsync/scripts/to_epub.py) turns web articles, HTML, Markdown, and plain text into clean e-ink EPUB 3 files with crisp black-and-white covers (high-contrast SVG out of the box, or grayscale PNG when Pillow is installed) and newspaper/editorial typography.
+
+Download the [sample Daily Edition EPUB (`docs/samples/sample-daily-edition.epub`)](docs/samples/sample-daily-edition.epub) to test how it looks on your own Kindle or KOReader device.
+
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <img src="docs/images/koreader-cover.png" alt="Daily Edition broadsheet cover in KOReader" width="190" /><br />
+      <sub>Broadsheet Cover</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/koreader-front-page.png" alt="Clickable Front Page with Editor's Note in KOReader" width="190" /><br />
+      <sub>Clickable Front Page</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/koreader-article-tldr.png" alt="Article page with TL;DR box and editorial typography in KOReader" width="190" /><br />
+      <sub>Story &amp; TL;DR Box</sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/koreader-article-diagrams.png" alt="Embedded e-ink diagrams rendered cleanly in KOReader" width="190" /><br />
+      <sub>Embedded E-Ink Diagrams</sub>
+    </td>
+  </tr>
+</table>
 
 - **Single articles:** generates a magazine/newspaper card cover with publication/source, bold title, date, and estimated reading time (`12 min read`). Pass `--no-cover` to omit the cover, or `--tldr "<summary>"` to add a bordered TL;DR callout below the byline.
 - **Daily & Sunday Edition bundles (`--newspaper`, `--sunday`):** compiles multiple articles (URLs, local files, or `--manifest`) into a single dated newspaper EPUB with a folded-newspaper sleep-screen cover (masthead, `NO. N · DATE · X STORIES · Y MIN` issue bar via `--issue-number` or persistent `sent.json` tracking, and the top 3 wrapped headlines), optional boxed Front Page **Editor's Note** (`--editors-note` / manifest `editors_note`), per-story **TL;DR** boxes, embedded e-ink charts & diagrams (`OEBPS/images/`, disable with `--no-images`), clickable Front Page index, and both EPUB 3 `nav.xhtml` and EPUB 2 `toc.ncx` so KOReader displays chapter ticks on the bottom progress bar for every story. Pass `--hold-longreads --longread-minutes 20 --sunday-queue ./sunday_queue.json` on weekday runs to hold long essays for `--sunday` (`YYYY-MM-DD — The Sunday Edition.epub`).
@@ -252,7 +295,7 @@ Pair `githubsync.koplugin` with these plugins and built-in KOReader features for
 
 When `auto_update = true` (the default), the plugin checks `plugin_repo` during sync (and on demand via **Tools → GitHub Sync → Check for plugin update**).
 
-- **`update_channel = "releases"`** *(default)*: tracks the latest published GitHub Release tag (e.g. `v0.1.0`). If no release has been published yet, it skips cleanly without error.
+- **`update_channel = "releases"`** *(default)*: tracks the latest published GitHub Release tag (e.g. `v0.3.3`). If no release has been published yet, it skips cleanly without error.
 - **`update_channel = "main"`**: tracks the latest commit on `plugin_branch` for bleeding-edge updates.
 
 1. Resolves the target release tag or branch commit SHA (works unauthenticated for public repos, or uses your token if configured).
@@ -292,11 +335,11 @@ The zip is written to `dist/githubsync.koplugin.zip` with `githubsync.koplugin/`
 - **Notes are not pushed (HTTP 403 or 404).** The token may only read the repository. For Device Flow, give the GitHub App **Contents: Read and write**, accept the change on its installation page, and sign in again. For a PAT, edit it and set **Contents: Read and write**. Auto-sync resumes after the next successful **Sync now**.
 - **Stats were skipped.** `statistics.sqlite3` is uploaded only when it exists and is under GitHub's 100 MB file limit.
 
-## Changelog, Contributing, and Security
+## Releases, Contributing, and Security
 
-- [CHANGELOG.md](CHANGELOG.md) — version history
+- [GitHub Releases](https://github.com/nhoelterhoff/githubsync.koplugin/releases) — version history and auto-generated release notes
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development setup and PR guidelines
-- [SECURITY.md](SECURITY.md) — vulnerability reporting and token least-privilege guidance
+- [SECURITY.md](SECURITY.md) — vulnerability reporting, Device Flow security, and token least-privilege guidance
 
 ## License
 
