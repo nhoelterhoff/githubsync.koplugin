@@ -9,17 +9,29 @@ If you discover a security vulnerability in `githubsync.koplugin`, please report
 
 We will acknowledge your report and work on a fix before public disclosure.
 
-## Token hygiene and least privilege
+## Authentication, token hygiene, and least privilege
 
-`githubsync.koplugin` communicates directly with the GitHub API using a Personal Access Token (PAT) stored in `githubsync_config.lua`. To minimize risk:
+`githubsync.koplugin` communicates directly with the GitHub API from the e-reader with no intermediary server. It supports two authentication methods:
+
+### 1. GitHub App Device Flow (recommended)
+
+- **No `client_secret` on the device:** Uses standard RFC 8628 GitHub App Device Flow (`Sign in with GitHub`) with a scannable QR code and short-lived user verification code.
+- **Least-privilege single-repo installation:** When installing the [`koreader-github-sync`](https://github.com/apps/koreader-github-sync) GitHub App, choose **Only select repositories** and select *only* your single KOReader reading repository. The app only requests **Contents: Read and write** (plus read-only repository metadata) — no Actions, Administration, or account-level write access.
+- **Short-lived tokens with automatic refresh rotation:** OAuth access tokens expire automatically and are refreshed silently in the background (proactively within 5 minutes of expiry and reactively on HTTP 401). Rotated access and refresh tokens are written atomically to `githubsync_auth.json` inside the plugin folder.
+- **Easy revocation:** Use **Tools → GitHub Sync → Settings → Account & repository → Sign out** to delete `githubsync_auth.json` locally, or revoke the app installation anytime at [github.com/settings/installations](https://github.com/settings/installations).
+
+### 2. Manual Personal Access Token (optional)
+
+If you prefer a manual token stored in `githubsync_config.lua` (which always takes precedence over Device Flow):
 
 1. **Use a fine-grained PAT** rather than a classic token.
 2. **Scope repository access** to *only* your single KOReader sync repository.
 3. **Grant only the minimum permission**: **Contents: Read and write** (no Actions, Administration, or account-level permissions).
 4. **Set an expiration date** and rotate the token periodically.
 
-## Keeping `githubsync_config.lua` private
+## Keeping credentials private
 
-- Never commit `githubsync_config.lua` to git (it is listed in `.gitignore` and excluded by `scripts/package.sh`).
+- Never commit `githubsync_config.lua` or `githubsync_auth.json` to git (both are listed in `.gitignore` and excluded by `scripts/package.sh`).
 - Store `githubsync_config.lua` in KOReader's `settings/` folder so it stays separate from plugin files.
-- The built-in self-updater never overwrites, reads, or deletes `githubsync_config.lua`, and validates every downloaded `.lua` file with `loadfile()` before swapping it into place.
+- The built-in self-updater never overwrites, reads, or deletes `githubsync_config.lua` or `githubsync_auth.json`, and validates every downloaded `.lua` file with `loadfile()` before swapping files into place.
+- Cross-host HTTP redirects strip the `Authorization` header automatically so tokens are never leaked outside GitHub's API host.
