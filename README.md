@@ -8,7 +8,7 @@
 
 ![Daily Edition in KOReader: broadsheet cover, clickable Front Page, and an article with a TL;DR box](docs/images/hero.png)
 
-**Example output:** [download a sample Daily Edition EPUB](docs/samples/sample-daily-edition.epub) built with the bundled `to_epub.py` script (5 public X Articles, 17 e-ink diagrams).
+**Example output:** [download a sample Daily Edition EPUB](docs/samples/daily-edition-sample.epub) built with the bundled `to_epub.py` script: five short original stories with a cover, Front Page, TL;DR boxes and two diagrams.
 
 ## How it works
 
@@ -53,22 +53,22 @@ npx skills add nhoelterhoff/githubsync.koplugin --skill install-githubsync
 <table>
   <tr>
     <th width="45%">On the Kindle</th>
-    <th width="55%"><code>notes/2026-12-26 — The Daily Edition.md</code></th>
+    <th width="55%"><code>notes/The Daily Edition - 2026-12-26.md</code></th>
   </tr>
   <tr>
     <td align="center"><img src="docs/images/koreader-note-sync.png" alt="KOReader Edit note dialog with an instruction for an AI agent" width="300" /></td>
     <td valign="top">
 
-**2026-12-26 — The Daily Edition**
+**The Daily Edition — 2026-12-26**
 
-- **Author:** Daily Edition
-- **File:** 2026-12-26 — The Daily Edition.epub
+- **Author:** The Daily Edition
+- **File:** The Daily Edition - 2026-12-26.epub
 
-**04 · Here's How We're Scaling the Forward Deployed Engineer Model · Page 54 · 2026-12-26 07:25:46**
+**Your Own Paper, on Your Own Reader (1 min read) · Page 4 · 2026-12-26 20:46:06**
 
-> When I joined PostHog's Forward Deployed Engineering team four months ago, a well-meaning friend told me: "Are you sure? The FDE model doesn't scale."
+> Anything that can commit a file to the repository, whether that is you, a script, or an assistant on a schedule, can put something on your reading list.
 
-**Note:** Summarize this and open a PR against our handbook. Also create a Linear task to review it next week.
+**Note:** Summarize this and open a PR against our handbook. Also create a task to review it next week.
 
 </td>
   </tr>
@@ -78,9 +78,9 @@ npx skills add nhoelterhoff/githubsync.koplugin --skill install-githubsync
 | :---: | :---: | :---: |
 | <img src="docs/images/koreader-signin-qr.png" alt="Sign in with GitHub QR code dialog" width="240" /> | <img src="docs/images/koreader-tools-menu.png" alt="GitHub Sync at the top of KOReader's Tools menu" width="240" /> | <img src="docs/images/koreader-githubsync-menu.png" alt="GitHub Sync submenu" width="240" /> |
 
-| Cover | Front Page | Story with TL;DR | Diagrams |
+| Cover | Front Page | Story with TL;DR | Diagram |
 | :---: | :---: | :---: | :---: |
-| <img src="docs/images/koreader-cover.png" alt="Daily Edition broadsheet cover" width="180" /> | <img src="docs/images/koreader-front-page.png" alt="Clickable Front Page with Editor's Note" width="180" /> | <img src="docs/images/koreader-article-tldr.png" alt="Article page with TL;DR box" width="180" /> | <img src="docs/images/koreader-article-diagrams.png" alt="E-ink diagrams in an article" width="180" /> |
+| <img src="docs/images/koreader-cover.png" alt="Daily Edition broadsheet cover" width="180" /> | <img src="docs/images/koreader-front-page.png" alt="Clickable Front Page with Editor's Note" width="180" /> | <img src="docs/images/koreader-article-tldr.png" alt="Article page with TL;DR box" width="180" /> | <img src="docs/images/koreader-article-diagrams.png" alt="E-ink diagram in an article" width="180" /> |
 
 *Captured in KOReader v2026.07.1's Linux build with demo data, not on a physical e-reader. Device frames are drawn; fonts and layout can differ on your device.*
 
@@ -219,15 +219,17 @@ python3 skills/install-githubsync/scripts/to_epub.py prepare \
 
 Without `--newspaper`, each article becomes its own EPUB with a cover and reading time. Covers are SVG, or grayscale PNG when Pillow is installed.
 
-**Sample with placeholder text:** [`daily-edition-sample.epub`](docs/samples/daily-edition-sample.epub) is a three-story edition for testing a first sync. Rebuild it from [`docs/samples/source/`](docs/samples/source/) (install Pillow first for the PNG cover):
+**Sample edition:** [`daily-edition-sample.epub`](docs/samples/daily-edition-sample.epub) contains only original placeholder text and diagrams. Rebuild it from [`docs/samples/source/`](docs/samples/source/). The diagrams are served locally while building, because the converter embeds images from web addresses only. Without Pillow installed, the cover is an SVG like the one in the screenshots.
 
 ```sh
+python3 -m http.server 8765 --bind 127.0.0.1 --directory docs/samples/source &
 python3 skills/install-githubsync/scripts/to_epub.py convert \
-  docs/samples/source/welcome.md docs/samples/source/notes.md docs/samples/source/evening.md \
+  docs/samples/source/{welcome,notes,finished,evening,hosting}.md \
   --newspaper --title "The Daily Edition" --date 2026-12-26 --issue-number 1 \
-  --source "Sample content" --author "githubsync.koplugin" --no-images \
-  --editors-note "A sample issue with original text. It contains no real news and no personal data." \
+  --source "Sample content" --author "githubsync.koplugin" \
+  --editors-note "A sample issue with original text about the plugin itself. It contains no real news and no personal data." \
   --out ./out
+kill %1
 ```
 
 </details>
@@ -235,13 +237,9 @@ python3 skills/install-githubsync/scripts/to_epub.py convert \
 <details>
 <summary><b>More screenshots</b></summary>
 
-| Library after **Sync now** | Menu | Settings |
-| :---: | :---: | :---: |
-| <img src="docs/images/synced-library.png" width="240" alt="KOReader file browser with the downloaded sample edition" /> | <img src="docs/images/menu.png" width="240" alt="GitHub Sync menu" /> | <img src="docs/images/settings.png" width="240" alt="GitHub Sync settings" /> |
-
-| Placeholder sample: cover | Placeholder sample: Front Page |
+| Library after **Sync now** | Settings |
 | :---: | :---: |
-| <img src="docs/images/sample-cover.png" width="240" alt="Cover of the placeholder sample edition" /> | <img src="docs/images/sample-front-page.png" width="240" alt="Front Page of the placeholder sample edition" /> |
+| <img src="docs/images/synced-library.png" width="240" alt="KOReader file browser with the downloaded sample edition" /> | <img src="docs/images/settings.png" width="240" alt="GitHub Sync settings" /> |
 
 </details>
 
