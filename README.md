@@ -16,51 +16,35 @@
 newsletters · X · RSS  →  your AI agent + skill  →  GitHub repo  ⇄  KOReader on your Kindle
 ```
 
-1. **GitHub is the sync layer.** Every AI agent already works well with GitHub, so there is no server or webhook to run. EPUBs pushed to `epubs/` in your private repo sync to your Kindle through the `githubsync.koplugin` plugin. Highlights and notes come back to `notes/` as Markdown about 5 seconds after you save them.
-2. **Skills handle setup and delivery.** [`install-githubsync`](skills/install-githubsync/SKILL.md) sets up KOReader. [`setup-kindle-email`](skills/setup-kindle-email/SKILL.md) sends to a stock Kindle through Amazon's `@kindle.com` email. Both include [`to_epub.py`](skills/install-githubsync/scripts/to_epub.py), which turns articles, X posts, newsletters and RSS into Daily and Sunday Editions.
-3. **Your favorite agent runs it.** Grok Bot, Claude Code, Codex, Cursor or Langdock collects your reading, builds the EPUB, and pushes or emails it. It can also watch `notes/` and act on instructions you write while reading.
+1. **GitHub is the sync layer.** No server or webhook to run. EPUBs pushed to `epubs/` in your private repo sync to your e-reader through the `githubsync.koplugin` plugin. Highlights and notes come back to `notes/` as Markdown about 5 seconds after you save them.
+2. **A skill handles setup and delivery.** [`install-githubsync`](skills/install-githubsync/SKILL.md) sets up KOReader and includes [`to_epub.py`](skills/install-githubsync/scripts/to_epub.py), which turns articles, X posts, newsletters and RSS into Daily and Sunday Editions.
+3. **Your favorite agent runs it.** Grok Bot, Claude Code, Codex, Cursor or Langdock collects your reading, builds the EPUB and pushes it. It can also act on instructions you write in your notes while reading.
 
 ## Quickstart with your AI agent
 
-| | KOReader (Kindle, Kobo, PocketBook, Android) | Stock Kindle, by email |
-| --- | --- | --- |
-| **You get** | Two-way sync: books in, notes out | Delivery only, no jailbreak needed |
-| **You need** | [KOReader](https://koreader.rocks/) and a GitHub account | Your `@kindle.com` address and an approved sender |
-
-**KOReader:** paste this into your agent.
+You need [KOReader](https://koreader.rocks/) on a Kindle, Kobo, PocketBook or Android device, and a GitHub account. Paste this into your agent:
 
 ```text
 Install and configure https://github.com/nhoelterhoff/githubsync.koplugin
 on my e-reader following skills/install-githubsync/SKILL.md.
 ```
 
-**Stock Kindle:** paste this instead.
-
-```text
-Set up Send-to-Kindle email delivery for my Kindle following
-skills/setup-kindle-email/SKILL.md in https://github.com/nhoelterhoff/githubsync.koplugin.
-```
-
 Or install the skill first:
 
 ```sh
-npx skills add nhoelterhoff/githubsync.koplugin --skill install-githubsync   # KOReader
-npx skills add nhoelterhoff/githubsync.koplugin --skill setup-kindle-email   # stock Kindle
+npx skills add nhoelterhoff/githubsync.koplugin --skill install-githubsync
 ```
 
-**Make it daily:** the [sources and routine guide](skills/install-githubsync/references/sources-and-routine.md) connects newsletters, X bookmarks and RSS, then schedules the edition in Grok Bot, Claude Code, Codex, Langdock or GitHub Actions (feeds only, no agent needed).
+**Make it daily:** the [sources and routine guide](skills/install-githubsync/references/sources-and-routine.md) connects newsletters, X bookmarks and RSS, then schedules the edition in your agent or GitHub Actions.
 
 ## Features
 
-- **Two-way sync:** downloads only new or changed EPUBs, directly through the GitHub API.
-- **Notes as Markdown:** one file per book in `notes/`, pushed on save and queued while offline.
-- **Backups:** highlight exports, KOReader metadata and reading statistics.
-- **Safe archiving:** finished books move to `archive/` only after their notes and metadata are backed up. Books removed from `epubs/` are removed from the device too, never because of an API error.
-- **QR-code sign-in:** GitHub App sign-in and repository picker on the device, with automatic token refresh. A personal access token also works.
-- **Quiet background sync:** runs on Wi-Fi connect, resume and book close. Manual syncs show an e-ink progress bar and can be bound to a gesture.
-- **Self-updating:** validates every Lua file before replacing the plugin, and never touches your config or sign-in.
-- **Newspaper editions:** e-ink covers, clickable Front Page, Editor's Note, TL;DR boxes, diagrams, and chapter ticks on the progress bar.
-- **Sunday Edition and deduplication:** holds long reads for the weekend and skips stories already delivered.
+- **Two-way sync:** downloads new or changed EPUBs, and pushes notes as Markdown, even after being offline.
+- **Safe archiving:** finished books move to `archive/` only after their notes and metadata are backed up. An API error never deletes a book.
+- **QR-code sign-in:** GitHub App sign-in and repository picker on the device. A personal access token also works.
+- **Quiet background sync:** runs on Wi-Fi connect, resume and book close, or from a gesture.
+- **Backups and self-updates:** saves highlights, metadata and reading statistics, and checks every update before installing it.
+- **Newspaper editions:** e-ink covers, clickable Front Page, TL;DR boxes and diagrams. Long reads can wait for a Sunday Edition, and delivered stories are skipped.
 
 ## Screenshots
 
@@ -102,13 +86,10 @@ npx skills add nhoelterhoff/githubsync.koplugin --skill setup-kindle-email   # s
 
 ## Recommended KOReader settings and plugins
 
-- **Reconnect on wake:** in **Settings (⚙️) → Network**, turn on **Restore Wi-Fi connection on resume** (Kindle and Kobo). Auto-sync never turns Wi-Fi on itself. Wi-Fi must have been on when you last used KOReader.
+- **Reconnect on wake:** in **Settings (⚙️) → Network**, turn on **Restore Wi-Fi connection on resume** (Kindle and Kobo). Auto-sync never turns Wi-Fi on itself.
 - **Skip the Wi-Fi prompt:** in the same menu, set **Action when Wi-Fi is off** to **Turn on**.
-- **Save battery:** turn on **Disable Wi-Fi connection when inactive**. KOReader warns that this is unreliable on Kindle.
 - **Sync with one tap:** in **Taps and gestures → Gesture manager**, pick a gesture, then **General → GitHub Sync: Sync now**.
-- **[Project: Title](https://github.com/joshuacant/ProjectTitle):** shows your library as a grid of covers.
-- **[KOAssistant](https://github.com/zeeyado/koassistant.koplugin):** ask AI about any highlighted passage.
-- **Built into KOReader:** two-column landscape mode, Reading Statistics, Wikipedia and dictionary lookup, and News Downloader for RSS.
+- **[Project: Title](https://github.com/joshuacant/ProjectTitle)** shows your library as covers. **[KOAssistant](https://github.com/zeeyado/koassistant.koplugin)** answers questions about highlighted text.
 
 ## Reference
 
@@ -235,7 +216,6 @@ python3 skills/install-githubsync/scripts/to_epub.py prepare \
 | `--no-cover`, `--no-images` | Leave out the cover or article images |
 | `--hold-longreads --longread-minutes 20 --sunday-queue ./sunday_queue.json` | Hold long essays on weekdays |
 | `--sunday` | Build the Sunday Edition from that queue |
-| `--send-kindle`, or the `send-kindle` command | Email the EPUB to your `@kindle.com` address |
 
 Without `--newspaper`, each article becomes its own EPUB with a cover and reading time. Covers are SVG, or grayscale PNG when Pillow is installed.
 
