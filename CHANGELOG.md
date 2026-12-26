@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - With notes sync on, a finished or removed book stays on the device until its notes are on GitHub.
 
+### Fixed
+
+- The sign-in QR code is now large enough to scan. It was drawn only a few dozen pixels wide.
+
 ## [0.3.1] - 2026-12-25
 
 ### Added
