@@ -173,6 +173,7 @@ You only create `epubs/`; the plugin creates the rest.
 **Notes**
 
 - `epubs/<name>.epub` becomes `notes/<name>.md`, and subfolders are kept. Trigger an agent or GitHub Action with `on: push: paths: ["notes/**"]`.
+- Highlighted passages are text that others wrote. Tell your agent to treat only your `**Note:**` lines as instructions, and to ask before it sends or changes anything outside the repository.
 - Sync is one way, from device to GitHub. Edits you make in `notes/` are overwritten.
 - Uploading waits while a dialog or the keyboard is open, and can briefly pause the page.
 - Only real changes are committed. Page numbers depend on font size, so changing it can update a file.

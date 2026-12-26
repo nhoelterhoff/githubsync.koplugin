@@ -631,7 +631,7 @@ def unique_epub_path(
 
 
 def clean_xml_text(text: str) -> str:
-    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]", "", text)
 
 
 def _escape_attr(val: str) -> str:
