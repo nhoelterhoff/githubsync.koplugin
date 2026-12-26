@@ -1,1 +1,0 @@
-../../install-githubsync/scripts/to_epub.py
