@@ -4,7 +4,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/nhoelterhoff/githubsync.koplugin)](https://github.com/nhoelterhoff/githubsync.koplugin/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Two-way GitHub sync for KOReader and AI agents: send EPUBs to your e-reader from a repo, get highlights, notes, progress and stats back. No server.**
+**GitHub-based sync for KOReader and AI agents: your repo is the library. EPUBs go to your e-reader; highlights, notes, progress and stats come back. No server.**
 
 ![Daily Edition in KOReader: broadsheet cover, clickable Front Page, and an article with a TL;DR box](docs/images/hero.png)
 
