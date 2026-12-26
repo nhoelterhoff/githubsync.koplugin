@@ -36,6 +36,12 @@ return {
     -- When set, this token takes precedence over Device Flow auth.
     token = "",
 
+    -- HTTPS certificates are checked against KOReader's CA bundle. If sync
+    -- reports a certificate error, check the device's date and time first.
+    -- Setting this to false exposes your token and plugin updates to anyone
+    -- who can intercept the network.
+    -- tls_verify = true,
+
     -- Optional GitHub App Client ID override for self-hosted GitHub Apps.
     -- Leave empty to use the built-in public githubsync.koplugin GitHub App.
     -- github_app_client_id = "Iv23li...",

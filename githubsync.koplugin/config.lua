@@ -22,6 +22,7 @@ Config.DEFAULTS = {
     token = "",
     github_app_client_id = "",
     api_base = "",
+    tls_verify = true,
     epubs_path = "epubs",
     highlights_path = "highlights",
     metadata_path = "metadata",
@@ -152,6 +153,7 @@ function Config.normalize(raw, opts)
     if cfg.notes_path == "" then
         cfg.notes_path = Config.DEFAULTS.notes_path
     end
+    cfg.tls_verify = raw.tls_verify ~= false
     cfg.mirror_delete = as_bool(raw.mirror_delete, cfg.mirror_delete)
     cfg.archive_on_read = as_bool(raw.archive_on_read, cfg.archive_on_read)
     cfg.archive_percent_threshold = as_number(raw.archive_percent_threshold, cfg.archive_percent_threshold)

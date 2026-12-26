@@ -249,6 +249,7 @@ kill %1
 - **Plugin missing from the menu:** the folder must be named `githubsync.koplugin` and contain `_meta.lua`. Restart KOReader fully.
 - **Not configured:** sign in and select a repository, or replace the example values in `githubsync_config.lua` and use **Settings → Diagnostics → Reload config file**.
 - **Test connection fails, often with HTTP 404:** install the [GitHub App](https://github.com/apps/koreader-github-sync) on your reading repository, or choose another under **Settings → Account & repository → Select repository**. For a PAT, check the token, repository name and **Contents: Read and write**.
+- **Certificate error ("certificate verify failed"):** check the device's date and time. Some public Wi-Fi sign-in pages and intercepting proxies cause the same error; try another network.
 - **Books do not download:** check that they are `.epub` files under `epubs_path` on the configured branch.
 - **A finished book is still on the device:** open it once or mark it complete, then sync. Check **Settings → Diagnostics → Last sync status** for an archive error.
 - **A book vanished from the device:** it left `epubs/` on GitHub. Look in `archive/`, `highlights/` and `metadata/`.
