@@ -105,6 +105,7 @@ function Updater:make_api(use_token)
         branch = branch,
         token = token,
         api_base = self.config.api_base,
+        tls_verify = self.config.tls_verify,
     }, self.http_request)
 end
 

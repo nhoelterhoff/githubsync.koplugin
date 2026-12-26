@@ -1384,12 +1384,120 @@ local function test_repo_listing_and_selection()
     if good then ok(name) end
 end
 
+local function test_tls_certificate_verification()
+    local name = "tls_certificate_verification"
+    local good = true
+
+    local function cert(...)
+        local names = { ... }
+        return {
+            extensions = function()
+                return { ["2.5.29.17"] = { dNSName = names } }
+            end,
+        }
+    end
+    local matches = GitHubAPI.certificate_matches_host
+    good = assert_true(name .. " exact", matches(cert("github.com"), "GitHub.com")) and good
+    good = assert_true(name .. " wildcard", matches(cert("*.githubusercontent.com"), "raw.githubusercontent.com")) and good
+    good = assert_true(name .. " other host", not matches(cert("example.com"), "api.github.com")) and good
+    good = assert_true(name .. " wildcard apex", not matches(cert("*.github.com"), "github.com")) and good
+    good = assert_true(name .. " wildcard two labels", not matches(cert("*.github.com"), "a.b.github.com")) and good
+    good = assert_true(name .. " wildcard tld", not matches(cert("*.com"), "github.com")) and good
+    good = assert_true(name .. " no names", not matches(cert(), "github.com")) and good
+    good = assert_true(name .. " no certificate", not matches(nil, "github.com")) and good
+    good = assert_eq(name .. " on by default", Config.normalize({}).tls_verify, true) and good
+    good = assert_eq(name .. " explicit opt-out", Config.normalize({ tls_verify = false }).tls_verify, false) and good
+    good = assert_eq(name .. " other values keep it on", Config.normalize({ tls_verify = "no" }).tls_verify, true) and good
+
+    local modules = { "socket", "ssl", "ssl.https", "socket.http", "ltn12", "socketutil" }
+    local originals = {}
+    for i = 1, #modules do
+        originals[modules[i]] = package.loaded[modules[i]]
+    end
+    local orig_is_file = Fs.is_file
+
+    local wrapped, served_cert, response
+    local tcp = setmetatable({}, { __index = {
+        settimeout = function() return 1 end,
+        connect = function() return 1 end,
+        close = function() return 1 end,
+    } })
+    local tls = setmetatable({}, { __index = {
+        sni = function() return 1 end,
+        settimeout = function() return 1 end,
+        dohandshake = function() return true end,
+        getpeercertificate = function() return served_cert end,
+    } })
+    local fake_socket = {
+        tcp = function() return tcp end,
+        try = function(value, err)
+            if not value then
+                error(err, 0)
+            end
+            return value
+        end,
+    }
+    local fake_http = {
+        request = function(req)
+            local conn = req.create()
+            local connected, err = pcall(conn.connect, conn, "api.github.com", req.port)
+            if not connected then
+                return nil, err
+            end
+            return 1, response.code, response.headers or {}, "HTTP/1.1"
+        end,
+    }
+    package.loaded["socket"] = fake_socket
+    package.loaded["ssl"] = { wrap = function(_, params) wrapped = params return tls end }
+    package.loaded["ssl.https"] = { request = function() return nil, "unverified transport used" end }
+    package.loaded["socket.http"] = fake_http
+    package.loaded["ltn12"] = { sink = { table = function() return function() return 1 end end } }
+    package.loaded["socketutil"] = nil
+    Fs.is_file = function() return true end
+
+    served_cert, response = cert("api.github.com"), { code = 200 }
+    local code = GitHubAPI.default_http_request({ url = "https://api.github.com/user" })
+    good = assert_eq(name .. " verified request", code, 200) and good
+    good = assert_eq(name .. " verifies peer", wrapped and wrapped.verify[1], "peer") and good
+    good = assert_true(name .. " uses a CA bundle", wrapped and wrapped.cafile) and good
+
+    served_cert = cert("attacker.example")
+    local code2, err2 = GitHubAPI.default_http_request({ url = "https://api.github.com/user" })
+    good = assert_eq(name .. " wrong host rejected", code2, nil) and good
+    good = assert_contains(name .. " wrong host message", err2, "not valid for api.github.com") and good
+
+    served_cert = cert("api.github.com")
+    response = { code = 302, headers = { location = "http://api.github.com/user" } }
+    local code3, err3 = GitHubAPI.default_http_request({ url = "https://api.github.com/user" })
+    good = assert_eq(name .. " downgrade rejected", code3, nil) and good
+    good = assert_contains(name .. " downgrade message", err3, "refusing redirect") and good
+
+    Fs.is_file = function() return false end
+    local code4, err4 = GitHubAPI.default_http_request({ url = "https://api.github.com/user" })
+    good = assert_eq(name .. " fails closed without CA bundle", code4, nil) and good
+    good = assert_contains(name .. " CA bundle message", err4, "no CA bundle") and good
+
+    Fs.is_file = orig_is_file
+    for i = 1, #modules do
+        package.loaded[modules[i]] = originals[modules[i]]
+    end
+    if good then
+        ok(name)
+    end
+end
+
 local function test_default_http_request_luasec_and_redirects()
     local name = "default_http_request_luasec_and_redirects"
     local tmp = tempdir()
     local orig_https = package.loaded["ssl.https"]
     local orig_ltn12 = package.loaded["ltn12"]
     local orig_socketutil = package.loaded["socketutil"]
+
+    -- Certificate verification has its own test; this one covers redirects.
+    local function unverified_request(opts)
+        opts.tls_verify = false
+        return GitHubAPI.default_http_request(opts)
+    end
 
     local calls = {}
     local responder = function()
@@ -1472,7 +1580,7 @@ local function test_default_http_request_luasec_and_redirects()
         return nil, "some error"
     end
     local err_dest = tmp .. "/err_dest.bin"
-    local code1, err1 = GitHubAPI.default_http_request({
+    local code1, err1 = unverified_request({
         url = "https://github.com/login/device/code",
         method = "POST",
         headers = { ["Accept"] = "application/json" },
@@ -1501,7 +1609,7 @@ local function test_default_http_request_luasec_and_redirects()
         ["Authorization"] = "Bearer ghu_secret",
         ["Accept"] = "application/octet-stream",
     }
-    local code2, body2 = GitHubAPI.default_http_request({
+    local code2, body2 = unverified_request({
         url = "https://api.github.com/repos/owner/repo/releases/assets/1",
         method = "GET",
         headers = caller_headers,
@@ -1516,7 +1624,7 @@ local function test_default_http_request_luasec_and_redirects()
     -- Same 302 flow with dest_path ensures redirect body is truncated
     calls = {}
     local ok_dest = tmp .. "/asset.zip"
-    local code2b, body2b = GitHubAPI.default_http_request({
+    local code2b, body2b = unverified_request({
         url = "https://api.github.com/repos/owner/repo/releases/assets/1",
         method = "GET",
         headers = caller_headers,
@@ -1538,7 +1646,7 @@ local function test_default_http_request_luasec_and_redirects()
         req.sink(nil)
         return 1, 201, {}, "HTTP/1.1 201 Created"
     end
-    local code3, body3 = GitHubAPI.default_http_request({
+    local code3, body3 = unverified_request({
         url = "https://api.github.com/v1/upload",
         method = "POST",
         headers = { ["Authorization"] = "Bearer ghu_same_host" },
@@ -1559,7 +1667,7 @@ local function test_default_http_request_luasec_and_redirects()
         return 1, 302, { Location = "https://api.github.com/loop" }, "HTTP/1.1 302 Found"
     end
     local loop_dest = tmp .. "/loop.bin"
-    local code4, err4 = GitHubAPI.default_http_request({
+    local code4, err4 = unverified_request({
         url = "https://api.github.com/loop",
         method = "GET",
         dest_path = loop_dest,
@@ -2887,6 +2995,7 @@ test_config_prefilled_plus_device_flow_and_pat_precedence()
 test_updater_preserves_auth_json()
 test_repo_listing_and_selection()
 test_default_http_request_luasec_and_redirects()
+test_tls_certificate_verification()
 test_repo_404_error_formatting()
 test_sync_progress_events()
 test_git_blob_sha()

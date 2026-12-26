@@ -122,6 +122,7 @@ function GitHubSync:makeAuth(cfg)
     return Auth:new({
         plugin_dir = self:pluginDir(),
         client_id = client_id,
+        tls_verify = cfg and cfg.tls_verify,
     })
 end
 

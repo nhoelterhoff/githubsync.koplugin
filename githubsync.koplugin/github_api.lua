@@ -114,6 +114,88 @@ local function is_redirect_status(code)
     return code == 301 or code == 302 or code == 303 or code == 307 or code == 308
 end
 
+-- KOReader ships this bundle and runs from its install directory. The second
+-- path covers Linux distributions that leave the bundle to the system.
+local CA_BUNDLES = { "data/ca-bundle.crt", "/etc/ssl/certs/ca-certificates.crt" }
+
+local function certificate_name_matches(pattern, host)
+    pattern = pattern:lower()
+    if pattern == host then
+        return true
+    end
+    -- A wildcard stands for exactly one leftmost label: *.example.com.
+    local suffix = pattern:match("^%*(%.[^%.%*]+%.[^%*]+)$")
+    if not suffix or host:sub(-#suffix) ~= suffix then
+        return false
+    end
+    local label = host:sub(1, #host - #suffix)
+    return label ~= "" and not label:find(".", 1, true)
+end
+
+--- LuaSec checks the certificate chain but not who it was issued to.
+function GitHubAPI.certificate_matches_host(cert, host)
+    local extensions = cert and cert:extensions()
+    local alt_names = extensions and extensions["2.5.29.17"]
+    local names = alt_names and alt_names.dNSName or {}
+    host = tostring(host):lower()
+    for i = 1, #names do
+        if certificate_name_matches(names[i], host) then
+            return true
+        end
+    end
+    return false
+end
+
+--- A LuaSocket `create` function that opens a verified TLS connection.
+-- LuaSec's defaults verify nothing, and https.request accepts no custom one.
+local function verified_tls_create(socket, ssl, https, cafile)
+    return function()
+        local conn = { sock = socket.try(socket.tcp()) }
+        local set_timeout = getmetatable(conn.sock).__index.settimeout
+        function conn:settimeout()
+            return set_timeout(self.sock, https.TIMEOUT)
+        end
+        function conn:close()
+            return self.sock:close()
+        end
+        function conn:connect(host, port)
+            socket.try(self.sock:connect(host, port))
+            self.sock = socket.try(ssl.wrap(self.sock, {
+                mode = "client",
+                protocol = "any",
+                options = { "all", "no_sslv2", "no_sslv3", "no_tlsv1" },
+                verify = { "peer", "fail_if_no_peer_cert" },
+                cafile = cafile,
+            }))
+            self.sock:sni(host)
+            self.sock:settimeout(https.TIMEOUT)
+            socket.try(self.sock:dohandshake())
+            if not GitHubAPI.certificate_matches_host(self.sock:getpeercertificate(), host) then
+                socket.try(nil, "certificate is not valid for " .. tostring(host))
+            end
+            local methods = getmetatable(self.sock).__index
+            for name, method in pairs(methods) do
+                if type(method) == "function" then
+                    conn[name] = function(wrapper, ...)
+                        return method(wrapper.sock, ...)
+                    end
+                end
+            end
+            return 1
+        end
+        return conn
+    end
+end
+
+local function find_ca_bundle()
+    for i = 1, #CA_BUNDLES do
+        if Fs.is_file(CA_BUNDLES[i]) then
+            return CA_BUNDLES[i]
+        end
+    end
+    return nil
+end
+
 local function default_http_request(opts)
     local https = Compat.try_require("ssl.https")
     local http = Compat.try_require("socket.http")
@@ -183,6 +265,38 @@ local function default_http_request(opts)
 
         local scheme = parse_url_origin(current_url)
         local transport = scheme == "http" and http or https
+        local tls_error
+        if scheme == "https" and https and opts.tls_verify ~= false then
+            local socket = Compat.try_require("socket")
+            local ssl = Compat.try_require("ssl")
+            local cafile = find_ca_bundle()
+            if not (socket and ssl and http) then
+                tls_error = "TLS libraries are not available"
+            elseif not cafile then
+                tls_error = "cannot verify TLS certificates: no CA bundle found"
+            elseif http.PROXY then
+                tls_error = "proxy not supported"
+            else
+                transport = http
+                -- Not every LuaSocket version picks 443 for an https URL.
+                local _, authority = parse_url_origin(current_url)
+                request.port = tonumber(authority and authority:match(":(%d+)$")) or 443
+                request.create = verified_tls_create(socket, ssl, https, cafile)
+                request.redirect = false
+            end
+        end
+        if tls_error then
+            if file_handle then
+                pcall(function()
+                    file_handle:close()
+                end)
+            end
+            if opts.dest_path then
+                Fs.remove(opts.dest_path)
+            end
+            reset_timeout()
+            return nil, tls_error
+        end
         if not transport then
             if file_handle then
                 pcall(function()
@@ -207,7 +321,11 @@ local function default_http_request(opts)
                 Fs.remove(opts.dest_path)
             end
             reset_timeout()
-            return nil, tostring(code or "network request failed")
+            local err = tostring(code or "network request failed")
+            if err:find("certificate verify failed", 1, true) then
+                err = err .. " (check the device's date and time)"
+            end
+            return nil, err
         end
 
         local num_code = tonumber(code) or code
@@ -230,8 +348,15 @@ local function default_http_request(opts)
                 return nil, "invalid redirect location"
             end
 
-            local _, prev_authority = parse_url_origin(current_url)
-            local _, next_authority = parse_url_origin(next_url)
+            local prev_scheme, prev_authority = parse_url_origin(current_url)
+            local next_scheme, next_authority = parse_url_origin(next_url)
+            if prev_scheme == "https" and next_scheme ~= "https" then
+                if opts.dest_path then
+                    Fs.remove(opts.dest_path)
+                end
+                reset_timeout()
+                return nil, "refusing redirect from HTTPS to " .. tostring(next_scheme)
+            end
             if prev_authority ~= next_authority then
                 delete_header_ci(current_headers, "authorization")
             end
@@ -328,6 +453,9 @@ end
 function GitHubAPI:request(opts)
     opts.timeout = opts.timeout or self.timeout
     opts.maxtime = opts.maxtime or self.maxtime
+    if self.config then
+        opts.tls_verify = self.config.tls_verify
+    end
     local req_opts = opts
     if self.auth and not opts._skip_auth_refresh then
         if self.auth:needs_refresh() then

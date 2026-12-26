@@ -79,6 +79,7 @@ function Auth:new(opts)
         auth_path = auth_path,
         client_id = non_empty(opts.client_id) or Auth.DEFAULT_GITHUB_APP_CLIENT_ID,
         http_request = opts.http_request or GitHubAPI.default_http_request,
+        tls_verify = opts.tls_verify,
         now_fn = opts.now or os.time,
         json = Compat.json(),
     }
@@ -178,6 +179,7 @@ function Auth:post_form(url, params)
         body = body,
         timeout = 30,
         maxtime = 60,
+        tls_verify = self.tls_verify,
     })
     if not code then
         return nil, resp or status or "network request failed"

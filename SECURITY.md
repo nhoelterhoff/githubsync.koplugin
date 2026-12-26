@@ -34,4 +34,6 @@ If you prefer a manual token stored in `githubsync_config.lua` (which always tak
 - Never commit `githubsync_config.lua` or `githubsync_auth.json` to git (both are listed in `.gitignore` and excluded by `scripts/package.sh`).
 - Store `githubsync_config.lua` in KOReader's `settings/` folder so it stays separate from plugin files.
 - The built-in self-updater never overwrites, reads, or deletes `githubsync_config.lua` or `githubsync_auth.json`, and validates every downloaded `.lua` file with `loadfile()` before swapping files into place.
+- HTTPS certificates are verified against KOReader's CA bundle, including the host name, and redirects from HTTPS to HTTP are refused. Versions up to 0.4.0 did not verify certificates: update, and if you synced over a network you do not trust, sign out and revoke the token.
+- `tls_verify = false` in the config turns verification off. It is only meant for recovery, because anyone on the network can then read your token and replace plugin updates.
 - The plugin removes the `Authorization` header when an HTTP redirect points to a different host.
