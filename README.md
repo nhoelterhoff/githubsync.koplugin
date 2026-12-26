@@ -4,7 +4,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/nhoelterhoff/githubsync.koplugin)](https://github.com/nhoelterhoff/githubsync.koplugin/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**GitHub-based sync for KOReader and AI agents: your repo is the library. EPUBs go to your e-reader; highlights, notes, progress and stats come back. No server.**
+**GitHub-based sync for KOReader and AI agents: your repo is the library. EPUBs go to your e-reader; highlights, notes, progress and stats come back.**
 
 ![Daily Edition in KOReader: broadsheet cover, clickable Front Page, and an article with a TL;DR box](docs/images/hero.png)
 
@@ -16,7 +16,7 @@
 EPUBs · articles · feeds  →  your AI agent + skill  →  GitHub repo  ⇄  KOReader
 ```
 
-1. **GitHub is the sync layer.** No server or webhook to run. Books travel from the repo to the device, and reading data travels back. EPUBs pushed to `epubs/` in your private repo sync to your e-reader through the `githubsync.koplugin` plugin. Highlights and notes come back to `notes/` as Markdown about 5 seconds after you save them.
+1. **GitHub is the sync layer.** Books travel from the repo to the device, and reading data travels back. EPUBs pushed to `epubs/` in your private repo sync to your e-reader through the `githubsync.koplugin` plugin. Highlights and notes come back to `notes/` as Markdown about 5 seconds after you save them.
 2. **A skill handles setup and EPUB building.** [`install-githubsync`](skills/install-githubsync/SKILL.md) sets up KOReader and includes [`to_epub.py`](skills/install-githubsync/scripts/to_epub.py) to turn articles, X posts, newsletters and RSS into e-ink EPUBs — including Daily and Sunday Editions.
 3. **Your favorite agent runs it.** Grok Bot, Claude Code, Codex, Cursor or Langdock pushes EPUBs to your repo and can act on instructions you write in your notes while reading.
 
