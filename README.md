@@ -4,21 +4,21 @@
 [![Latest Release](https://img.shields.io/github/v/release/nhoelterhoff/githubsync.koplugin)](https://github.com/nhoelterhoff/githubsync.koplugin/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**Your AI agent writes your daily newspaper. GitHub syncs it to your Kindle, and your notes back.**
+**Two-way GitHub sync for KOReader and AI agents — push EPUBs to your e-reader, pull highlights and notes back as Markdown.**
 
 ![Daily Edition in KOReader: broadsheet cover, clickable Front Page, and an article with a TL;DR box](docs/images/hero.png)
 
-**Try it now:** [download the sample Daily Edition EPUB](docs/samples/sample-daily-edition.epub) (5 public X Articles, 17 e-ink diagrams).
+**Example output:** [download a sample Daily Edition EPUB](docs/samples/sample-daily-edition.epub) built with the bundled `to_epub.py` script (5 public X Articles, 17 e-ink diagrams).
 
 ## How it works
 
 ```text
-newsletters · X · RSS  →  your AI agent + skill  →  GitHub repo  ⇄  KOReader on your Kindle
+EPUBs · articles · feeds  →  your AI agent + skill  →  GitHub repo  ⇄  KOReader
 ```
 
 1. **GitHub is the sync layer.** No server or webhook to run. EPUBs pushed to `epubs/` in your private repo sync to your e-reader through the `githubsync.koplugin` plugin. Highlights and notes come back to `notes/` as Markdown about 5 seconds after you save them.
-2. **A skill handles setup and delivery.** [`install-githubsync`](skills/install-githubsync/SKILL.md) sets up KOReader and includes [`to_epub.py`](skills/install-githubsync/scripts/to_epub.py), which turns articles, X posts, newsletters and RSS into Daily and Sunday Editions.
-3. **Your favorite agent runs it.** Grok Bot, Claude Code, Codex, Cursor or Langdock collects your reading, builds the EPUB and pushes it. It can also act on instructions you write in your notes while reading.
+2. **A skill handles setup and EPUB building.** [`install-githubsync`](skills/install-githubsync/SKILL.md) sets up KOReader and includes [`to_epub.py`](skills/install-githubsync/scripts/to_epub.py) to turn articles, X posts, newsletters and RSS into e-ink EPUBs — including Daily and Sunday Editions.
+3. **Your favorite agent runs it.** Grok Bot, Claude Code, Codex, Cursor or Langdock pushes EPUBs to your repo and can act on instructions you write in your notes while reading.
 
 ## Quickstart with your AI agent
 
