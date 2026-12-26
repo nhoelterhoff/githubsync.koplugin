@@ -2831,6 +2831,32 @@ local function test_tools_menu_pinning_and_slim_menu()
     if good then ok(name) end
 end
 
+local function test_device_flow_qr_size()
+    local name = "sign-in QR code is sized to 60% of the shorter screen side"
+    local saved_device, saved_qr = package.loaded["device"], package.loaded["ui/widget/qrmessage"]
+    local width, height = 1072, 1448
+    package.loaded["device"] = {
+        screen = {
+            getWidth = function() return width end,
+            getHeight = function() return height end,
+        },
+    }
+    package.loaded["ui/widget/qrmessage"] = { new = function(_, o) return o end }
+    local good = true
+    local success, err = with_plugin(function(plugin, ui)
+        plugin:showDeviceFlowQR("https://github.com/login/device")
+        good = assert_eq(name .. " portrait width", ui.open[1].width, 643) and good
+        good = assert_eq(name .. " portrait height", ui.open[1].height, 643) and good
+        width, height = 1024, 758
+        plugin:showDeviceFlowQR("https://github.com/login/device")
+        good = assert_eq(name .. " replaces the open code", #ui.open, 1) and good
+        good = assert_eq(name .. " landscape width", ui.open[1].width, 454) and good
+    end)
+    package.loaded["device"], package.loaded["ui/widget/qrmessage"] = saved_device, saved_qr
+    good = assert_true(name .. " runs", success, tostring(err)) and good
+    if good then ok(name) end
+end
+
 -- Run
 test_config_defaults_and_override()
 test_config_plugin_fallback()
@@ -2879,6 +2905,7 @@ test_dispatcher_action_and_gesture_sync()
 test_updater_never_shows_commit_sha()
 test_progress_dialog_native_and_fallback()
 test_tools_menu_pinning_and_slim_menu()
+test_device_flow_qr_size()
 
 io.stdout:write(string.format("\n%d passed, %d failed\n", passed, failed))
 if failed > 0 then

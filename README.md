@@ -20,6 +20,12 @@ These are not photos or captures of an e-reader. They are screenshots from the o
 | --- | --- | --- |
 | <img src="docs/images/settings.png" width="240" alt="GitHub Sync settings with sync and backup toggles"> | <img src="docs/images/sample-cover.png" width="240" alt="Generated newspaper cover of the sample edition"> | <img src="docs/images/sample-front-page.png" width="240" alt="Front page with an editor's note and three stories"> |
 
+**Signing in** (same Linux build; `ABCD-1234` is an example code, not a real one, and nothing was sent to GitHub):
+
+| Code dialog | After **Show QR code** |
+| --- | --- |
+| <img src="docs/images/signin-code.png" width="360" alt="Sign in with GitHub dialog showing an example code"> | <img src="docs/images/signin-qr.png" width="360" alt="Large QR code for github.com/login/device over the sign-in dialog"> |
+
 ## Sample edition
 
 [`docs/samples/daily-edition-sample.epub`](docs/samples/daily-edition-sample.epub) is a three-story Daily Edition with original placeholder text. Copy it into your repository's `epubs/` folder to try a first sync. To rebuild it from [`docs/samples/source/`](docs/samples/source/) (install the converter's requirements and Pillow first, for the PNG cover):

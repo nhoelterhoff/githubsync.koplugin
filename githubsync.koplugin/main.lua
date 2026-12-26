@@ -1045,9 +1045,17 @@ function GitHubSync:showDeviceFlowQR(url)
         pcall(UIManager.close, UIManager, self._qr_dialog)
         self._qr_dialog = nil
     end
+    local qr_size
+    local Device = Compat.try_require("device")
+    local screen = type(Device) == "table" and Device.screen
+    if screen and screen.getWidth and screen.getHeight then
+        qr_size = math.floor(math.min(screen:getWidth(), screen:getHeight()) * 0.6)
+    end
     local qr_widget
     qr_widget = QRMessage:new{
         text = url,
+        width = qr_size,
+        height = qr_size,
         dismiss_callback = function()
             if self._qr_dialog == qr_widget then
                 self._qr_dialog = nil
