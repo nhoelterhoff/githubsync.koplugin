@@ -1427,6 +1427,12 @@ class SundayLongreadEditionTests(unittest.TestCase):
                 self.assertIn("E-INK SUNDAY EDITION", cover_svg)
 
 
+class ImageFormatTests(unittest.TestCase):
+    def test_postscript_is_not_opened_as_an_image(self) -> None:
+        eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\nshowpage\n"
+        self.assertEqual(to_epub._process_image_for_eink(eps)[0], "fail")
+
+
 class PrivateNetworkTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

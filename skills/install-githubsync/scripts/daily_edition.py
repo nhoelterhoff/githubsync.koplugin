@@ -29,6 +29,9 @@ import to_epub
 
 MAX_MANIFEST_BYTES = 10 * 1024 * 1024
 MAX_ITEMS = 200
+MAX_FILE_BYTES = 50 * 1024 * 1024
+# GitHub rejects files over 100 MB, and a commit holding one would block every later push.
+MAX_EDITION_BYTES = 95 * 1024 * 1024
 TEXT_KEYS = (
     "title", "author", "date", "source", "tldr", "format", "body", "fallback_body",
     "bookmark_id", "email_message_id", "attachment_id", "feed_entry_id",
@@ -50,6 +53,8 @@ def _inbox_file(inbox: Path, raw: Any) -> str:
     path = (inbox / raw).resolve()
     if not _inside(path, inbox) or not path.is_file():
         raise ValueError(f"Not a file inside the inbox: {raw}")
+    if path.stat().st_size > MAX_FILE_BYTES:
+        raise ValueError(f"File is larger than {MAX_FILE_BYTES} bytes: {raw}")
     return str(path)
 
 
@@ -187,6 +192,8 @@ def publish(args: argparse.Namespace) -> dict[str, Any]:
             used: set[Path] = set()
             for entry in summary["ready"]:
                 source = Path(entry["epub_path"])
+                if source.stat().st_size > MAX_EDITION_BYTES:
+                    raise PublishError(f"{source.name} is too large for GitHub")
                 (repo / "epubs").mkdir(exist_ok=True)
                 dest = to_epub.unique_epub_path(repo / "epubs", source.stem, used, overwrite=False)
                 shutil.copyfile(source, dest)

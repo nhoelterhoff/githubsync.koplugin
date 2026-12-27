@@ -810,6 +810,9 @@ def _download_image_bytes(
         return None
 
 
+RASTER_FORMATS = ("JPEG", "PNG", "GIF", "WEBP", "BMP")
+
+
 def _process_image_for_eink(raw_bytes: bytes) -> tuple[str, str | None, str | None, bytes | None]:
     """Convert/validate raw image bytes for e-ink embedding.
 
@@ -823,7 +826,8 @@ def _process_image_for_eink(raw_bytes: bytes) -> tuple[str, str | None, str | No
 
     if Image is not None:
         try:
-            with Image.open(io.BytesIO(raw_bytes)) as opened:
+            # Images come from strangers. Other formats can start external programs (EPS runs Ghostscript).
+            with Image.open(io.BytesIO(raw_bytes), formats=RASTER_FORMATS) as opened:
                 orig_fmt = (opened.format or "").upper()
                 w, h = opened.size
                 if w < MIN_IMAGE_DIM or h < MIN_IMAGE_DIM:

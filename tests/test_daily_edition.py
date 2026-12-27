@@ -107,6 +107,20 @@ class DailyEditionTests(unittest.TestCase):
         rc, report = self._run()
         self.assertEqual((rc, report["delivered"]), (1, []))
 
+    def test_files_too_large_for_github_are_not_committed(self) -> None:
+        with mock.patch.object(daily_edition, "MAX_FILE_BYTES", 5):
+            self._manifest(GOOD)
+            rc, report = self._run()
+        self.assertEqual((rc, report["delivered"]), (1, []))
+        self.assertIn("larger than", report["errors"][0]["error"])
+        with mock.patch.object(daily_edition, "MAX_EDITION_BYTES", 5):
+            self._manifest(GOOD)
+            rc, report = self._run()
+        self.assertEqual(rc, 1)
+        self.assertIn("too large", report["error"])
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(self._pushed_files(), ["README.md"])
+
     def test_private_addresses_stay_blocked(self) -> None:
         with socket.create_server(("127.0.0.1", 0)) as server:
             url = f"http://127.0.0.1:{server.getsockname()[1]}/admin"
