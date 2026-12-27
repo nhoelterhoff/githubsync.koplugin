@@ -126,6 +126,8 @@ python3 scripts/to_epub.py prepare --manifest ./manifest.json --rss https://exam
 python3 scripts/to_epub.py record --prepared ./out/prepared.json --state-file ./sent.json --tz UTC
 ```
 
+For a scheduled routine on the user's computer, do not give the agent a shell. Let it write into an inbox folder and publish with `scripts/daily_edition.py`, as described in [sources-and-routine.md](references/sources-and-routine.md#local-routine-with-a-restricted-agent).
+
 ## Connect sources and schedule the daily routine
 
 Once **Sync now** works, offer a daily edition from the user's own newsletters, X bookmarks and feeds. Follow [`references/sources-and-routine.md`](references/sources-and-routine.md).

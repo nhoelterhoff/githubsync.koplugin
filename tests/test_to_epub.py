@@ -250,7 +250,7 @@ class FetchDecodingTests(unittest.TestCase):
         if content_type:
             resp.headers["Content-Type"] = content_type
         resp.encoding = to_epub.requests.utils.get_encoding_from_headers(resp.headers)
-        with mock.patch.object(to_epub.requests, "get", return_value=resp):
+        with mock.patch.object(to_epub.requests.Session, "get", return_value=resp):
             article, err = to_epub.fetch_url_article(resp.url)
         self.assertIsNone(err)
         assert article is not None
@@ -966,11 +966,12 @@ class SkillDocsTests(unittest.TestCase):
                 with mock.patch("imaplib.IMAP4_SSL", return_value=box), mock.patch.dict(os.environ, env):
                     exec(compile(script, "imap", "exec"), {})
                 item = json.loads(Path("manifest.json").read_text(encoding="utf-8"))["items"][0]
+                body = Path(item["body_file"]).read_text(encoding="utf-8")
             finally:
                 os.chdir(cwd)
         self.assertEqual((item["title"], item["source"], item["format"]), ("Weekly", "Example Letter", "html"))
         self.assertEqual(item["email_message_id"], "<m1@example.com>")
-        self.assertIn("Hello reader", item["body"])
+        self.assertIn("Hello reader", body)
 
 
 def _make_solid_png(width: int, height: int, gray: int = 128) -> bytes:
@@ -1053,7 +1054,9 @@ class EinkImagesTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        rc, result = self._run_cli(["convert", str(html_file), "--out", str(self.out_dir)])
+        rc, result = self._run_cli(
+            ["convert", str(html_file), "--out", str(self.out_dir), "--allow-private-network"]
+        )
         self.assertEqual(rc, 0)
         self.assertEqual(result["errors"], [])
         epub_path = Path(result["converted"][0]["epub_path"])
@@ -1085,7 +1088,9 @@ class EinkImagesTests(unittest.TestCase):
             f"![Missing Sketch]({self.base_url}/nope.png)\n",
             encoding="utf-8",
         )
-        rc_md, res_md = self._run_cli(["convert", str(md_file), "--out", str(self.out_dir)])
+        rc_md, res_md = self._run_cli(
+            ["convert", str(md_file), "--out", str(self.out_dir), "--allow-private-network"]
+        )
         self.assertEqual(rc_md, 0)
         md_epub = Path(res_md["converted"][0]["epub_path"])
         md_xhtml = assert_valid_epub3(self, md_epub, "Architecture Notes")
@@ -1420,6 +1425,144 @@ class SundayLongreadEditionTests(unittest.TestCase):
                 self.assertIn("THE SUNDAY EDITION", cover_svg)
                 self.assertIn("NO. 7", cover_svg)
                 self.assertIn("E-INK SUNDAY EDITION", cover_svg)
+
+
+class ImageFormatTests(unittest.TestCase):
+    def test_postscript_is_not_opened_as_an_image(self) -> None:
+        eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\nshowpage\n"
+        self.assertEqual(to_epub._process_image_for_eink(eps)[0], "fail")
+
+
+class PrivateNetworkTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.seen: list[str] = []
+        seen = self.seen
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                seen.append(self.path)
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.2:{self.server.server_port}/secret")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<html><title>Admin</title><body><p>secret</p></body></html>")
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        # All interfaces, so that 127.0.0.2 reaches the server too.
+        self.server = ThreadingHTTPServer(("0.0.0.0", 0), _Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        patcher = mock.patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        self.tmp.cleanup()
+
+    def test_only_public_addresses_count_as_public(self) -> None:
+        for address in ("93.184.216.34", "2606:4700::1111", "64:ff9b::5db8:d822"):
+            self.assertTrue(to_epub._is_public_address(address), address)
+        for address in (
+            "127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1",
+            "0.0.0.0", "224.0.0.1", "::1", "::", "fe80::1%eth0", "fd00::1", "fec0::1", "ff02::1",
+            "::ffff:127.0.0.1", "2002:7f00:1::1", "64:ff9b::a00:1",
+        ):
+            self.assertFalse(to_epub._is_public_address(address), address)
+
+    def test_articles_feeds_and_images_on_private_addresses_are_refused(self) -> None:
+        for url in (self.url, self.url.replace("127.0.0.1", "localhost")):
+            article, err = to_epub.fetch_url_article(f"{url}/page")
+            self.assertIsNone(article)
+            self.assertIn("Blocked non-public address", err)
+        with self.assertRaises(to_epub.BlockedAddressError):
+            to_epub.fetch_feed_bytes(f"{self.url}/feed.xml")
+        self.assertIsNone(to_epub._download_image_bytes(f"{self.url}/image.png"))
+        self.assertEqual(self.seen, [])
+
+    def test_redirect_to_a_private_address_is_refused(self) -> None:
+        with mock.patch.object(to_epub, "_is_public_address", lambda address: address == "127.0.0.1"):
+            article, err = to_epub.fetch_url_article(f"{self.url}/redirect")
+        self.assertIsNone(article)
+        self.assertIn("127.0.0.2", err)
+        self.assertEqual(self.seen, ["/redirect"])
+
+    def test_private_target_is_not_sent_to_a_proxy(self) -> None:
+        with mock.patch.dict(os.environ, {"http_proxy": self.url}):
+            article, err = to_epub.fetch_url_article("http://169.254.169.254/latest/meta-data/")
+        self.assertIsNone(article)
+        self.assertIn("169.254.169.254", err)
+        self.assertEqual(self.seen, [])
+
+    def test_allow_private_network_flag_applies_to_that_run_only(self) -> None:
+        argv = ["convert", f"{self.url}/page", "--out", str(self.root / "out")]
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(to_epub.main([*argv, "--allow-private-network"]), 0)
+            self.assertEqual(to_epub.main(argv), 1)
+        self.assertEqual(self.seen, ["/page"])
+
+
+class OneBadStoryTests(unittest.TestCase):
+    # Markdown that the converter turns into overlapping tags.
+    BAD = {"kind": "content", "title": "Broken", "format": "markdown", "body": "**a _b** c_"}
+    GOOD = {"kind": "content", "title": "Fine", "body": "<p>Readable.</p>"}
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.manifest = self.root / "manifest.json"
+
+    def _run(self, command: str, items: list, *extra: str) -> dict:
+        self.manifest.write_text(json.dumps({"items": items}), encoding="utf-8")
+        out = ["--out-dir", str(self.root / "out"), "--state-file", str(self.root / "sent.json")]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            to_epub.main([command, "--manifest", str(self.manifest), *out, "--newspaper", *extra])
+        return json.loads(buf.getvalue())
+
+    def test_bad_story_does_not_stop_the_edition(self) -> None:
+        for command, key in (("prepare", "ready"), ("convert", "converted")):
+            with self.subTest(command):
+                result = self._run(command, [self.BAD, self.GOOD])
+                self.assertEqual(result[key][0]["stories"], ["Fine"])
+                self.assertEqual(len(result["errors"]), 1)
+                self.assertIn("not well-formed", result["errors"][0]["error"])
+        record = json.loads((self.root / "out" / "prepared.json").read_text(encoding="utf-8"))
+        self.assertEqual([item["title"] for item in record["items"]], ["Fine"])
+
+    def test_values_that_cannot_be_encoded_do_not_stop_the_edition(self) -> None:
+        odd = {**self.GOOD, "title": "Odd \ud800", "url": "https://example.com/?q=\udfff"}
+        result = self._run("prepare", [odd, self.GOOD])
+        self.assertEqual(result["ready"][0]["story_count"], 2)
+
+    def test_bad_sunday_queue_entry_stays_queued(self) -> None:
+        queue = self.root / "queue.json"
+        entries = [
+            {"title": "Broken", "body_xhtml": "<p>unclosed", "word_count": 5},
+            {"title": "Also broken", "body_xhtml": "<p>x</p>", "word_count": "many"},
+            {"title": "Fine", "body_xhtml": "<p>Readable.</p>", "word_count": 1},
+        ]
+        for command, key in (("prepare", "ready"), ("convert", "converted")):
+            with self.subTest(command):
+                queue.write_text(json.dumps({"items": entries}), encoding="utf-8")
+                result = self._run(command, [], "--sunday", "--sunday-queue", str(queue))
+                self.assertEqual(result[key][0]["stories"], ["Fine"])
+                self.assertEqual(len(result["errors"]), 2)
+                kept = json.loads(queue.read_text(encoding="utf-8"))["items"]
+                self.assertEqual(kept, entries[:2])
 
 
 if __name__ == "__main__":

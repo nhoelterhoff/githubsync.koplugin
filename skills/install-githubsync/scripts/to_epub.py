@@ -16,24 +16,25 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import html
 import io
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import sys
 import tempfile
 import textwrap
-import urllib.error
-import urllib.request
 import uuid
 import zipfile
 from datetime import datetime, timedelta, timezone, tzinfo
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -687,51 +688,129 @@ def _probe_image_format_and_size(data: bytes) -> tuple[str, int, int] | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Network access
+# ---------------------------------------------------------------------------
+
+# Article, feed and image URLs come from emails, posts and web pages. Without a check, one of them
+# could make this computer read its router, another device or a cloud metadata service.
+# --allow-private-network turns the check off.
+ALLOW_PRIVATE_NETWORK = False
+
+_NAT64_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+
+
+class BlockedAddressError(Exception):
+    """A URL, or a redirect from it, points to an address that is not on the public internet."""
+
+
+def _is_public_address(address: str) -> bool:
+    ip = ipaddress.ip_address(address.split("%")[0])
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.is_site_local:
+            return False
+        embedded = ip.ipv4_mapped or ip.sixtofour
+        if embedded is None and ip in _NAT64_PREFIX:
+            embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        if embedded is not None:
+            ip = embedded
+    return ip.is_global and not ip.is_multicast
+
+
+def _require_public(address: str, host: str) -> None:
+    if not _is_public_address(address):
+        raise BlockedAddressError(f"Blocked non-public address {address} for {host}")
+
+
+def _public_only_adapter() -> Any:
+    """A requests adapter that refuses non-public addresses, including on every redirect."""
+    from requests.adapters import HTTPAdapter
+    from requests.utils import select_proxy
+    from urllib3.connection import HTTPConnection, HTTPSConnection
+    from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+
+    def checked(base: type) -> type:
+        class Checked(base):
+            def _new_conn(self) -> Any:
+                sock = super()._new_conn()
+                # The connected address, so a DNS answer cannot change after the check.
+                try:
+                    _require_public(sock.getpeername()[0], self.host)
+                except BaseException:
+                    sock.close()
+                    raise
+                return sock
+
+        return Checked
+
+    class HTTPPool(HTTPConnectionPool):
+        ConnectionCls = checked(HTTPConnection)
+
+    class HTTPSPool(HTTPSConnectionPool):
+        ConnectionCls = checked(HTTPSConnection)
+
+    class Adapter(HTTPAdapter):
+        def init_poolmanager(self, *args: Any, **kwargs: Any) -> None:
+            super().init_poolmanager(*args, **kwargs)
+            self.poolmanager.pool_classes_by_scheme = {"http": HTTPPool, "https": HTTPSPool}
+
+        def send(self, request: Any, *args: Any, **kwargs: Any) -> Any:
+            if select_proxy(request.url, kwargs.get("proxies")):
+                # The proxy makes the connection, so only the name can be checked here.
+                host = urlsplit(request.url).hostname or ""
+                try:
+                    found = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+                except (OSError, UnicodeError):
+                    found = []  # Only the proxy can resolve this name.
+                for info in found:
+                    _require_public(info[4][0], host)
+            return super().send(request, *args, **kwargs)
+
+    return Adapter()
+
+
+@contextlib.contextmanager
+def _http_get(url: str, *, headers: dict[str, str], timeout: int) -> Iterator[Any]:
+    """Streamed GET that only reaches public addresses unless ALLOW_PRIVATE_NETWORK is set."""
+    with requests.Session() as session:
+        if not ALLOW_PRIVATE_NETWORK:
+            adapter = _public_only_adapter()
+            session.mount("http://", adapter)
+            session.mount("https://", adapter)
+        with session.get(url, headers=headers, timeout=timeout, allow_redirects=True, stream=True) as resp:
+            yield resp
+
+
 def _download_image_bytes(
     url: str,
     *,
     timeout: int = IMAGE_FETCH_TIMEOUT,
     max_bytes: int = MAX_IMAGE_BYTES,
 ) -> bytes | None:
-    """Download remote image bytes with a safe timeout and size cap (requests or stdlib urllib)."""
-    if not url or not url.lower().startswith(("http://", "https://")):
+    """Download remote image bytes with a safe timeout and size cap."""
+    if requests is None or not url or not url.lower().startswith(("http://", "https://")):
         return None
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "image/png,image/jpeg,image/webp,image/*;q=0.8,*/*;q=0.5",
     }
-    if requests is not None:
-        try:
-            with requests.get(url, headers=headers, timeout=timeout, allow_redirects=True, stream=True) as resp:
-                if resp.status_code >= 400:
-                    return None
-                raw = bytearray()
-                for chunk in resp.iter_content(chunk_size=65536):
-                    if not chunk:
-                        continue
-                    raw.extend(chunk)
-                    if len(raw) > max_bytes:
-                        return None
-                return bytes(raw)
-        except Exception:
-            return None
-
-    req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if getattr(resp, "status", 200) >= 400:
+        with _http_get(url, headers=headers, timeout=timeout) as resp:
+            if resp.status_code >= 400:
                 return None
             raw = bytearray()
-            while True:
-                chunk = resp.read(65536)
+            for chunk in resp.iter_content(chunk_size=65536):
                 if not chunk:
-                    break
+                    continue
                 raw.extend(chunk)
                 if len(raw) > max_bytes:
                     return None
             return bytes(raw)
     except Exception:
         return None
+
+
+RASTER_FORMATS = ("JPEG", "PNG", "GIF", "WEBP", "BMP")
 
 
 def _process_image_for_eink(raw_bytes: bytes) -> tuple[str, str | None, str | None, bytes | None]:
@@ -747,7 +826,8 @@ def _process_image_for_eink(raw_bytes: bytes) -> tuple[str, str | None, str | No
 
     if Image is not None:
         try:
-            with Image.open(io.BytesIO(raw_bytes)) as opened:
+            # Images come from strangers. Other formats can start external programs (EPS runs Ghostscript).
+            with Image.open(io.BytesIO(raw_bytes), formats=RASTER_FORMATS) as opened:
                 orig_fmt = (opened.format or "").upper()
                 w, h = opened.size
                 if w < MIN_IMAGE_DIM or h < MIN_IMAGE_DIM:
@@ -1382,7 +1462,7 @@ def fetch_url_article(
         "Accept-Language": "en-US,en;q=0.9",
     }
     try:
-        with requests.get(url, headers=headers, timeout=timeout, allow_redirects=True, stream=True) as resp:
+        with _http_get(url, headers=headers, timeout=timeout) as resp:
             if resp.status_code >= 400:
                 return None, f"HTTP {resp.status_code}"
             ctype = (resp.headers.get("Content-Type") or "").lower()
@@ -1402,6 +1482,8 @@ def fetch_url_article(
             header_charset = resp.encoding if "charset=" in ctype else None
             raw_text = decode_html_bytes(raw_bytes, header_charset)
             final_url = resp.url or url
+    except BlockedAddressError as exc:
+        return None, str(exc)
     except requests.Timeout:
         return None, f"Request timed out after {timeout}s"
     except requests.RequestException as exc:
@@ -1598,7 +1680,7 @@ def fetch_feed_bytes(feed: str, timeout: int = 25, max_bytes: int = 10 * 1024 * 
         "User-Agent": USER_AGENT,
         "Accept": "application/rss+xml,application/atom+xml,application/xml;q=0.9,*/*;q=0.8",
     }
-    with requests.get(feed, headers=headers, timeout=timeout, stream=True) as resp:
+    with _http_get(feed, headers=headers, timeout=timeout) as resp:
         if resp.status_code >= 400:
             raise ValueError(f"HTTP {resp.status_code}")
         raw = bytearray()
@@ -2581,6 +2663,23 @@ def build_epub(
         zf.writestr("OEBPS/content.xhtml", content_xhtml.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
 
 
+def _validate_story(art: dict[str, Any]) -> None:
+    """Raise ValueError for a story that would make the whole edition fail to build."""
+    header = _build_story_header_html(
+        art["title"],
+        author=art.get("author") or "",
+        source=art.get("source") or "",
+        date=art.get("date") or "",
+        url=art.get("url") or "",
+        word_count=int(art.get("word_count") or 0),
+        tldr=art.get("tldr") or "",
+    )
+    _validate_xml(
+        f'<html xmlns="http://www.w3.org/1999/xhtml"><body>{header}\n{art.get("body_xhtml") or ""}</body></html>',
+        "story",
+    )
+
+
 def build_newspaper_epub(
     output_path: Path,
     articles: list[dict[str, Any]],
@@ -2949,8 +3048,31 @@ def enqueue_sunday_articles(
     return added, skipped_dup
 
 
-def clear_sunday_queue(path: Path) -> None:
-    atomic_write_json(path, {"items": []})
+def read_sunday_queue_stories(
+    path: Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (stories, unusable raw entries, errors) so that one bad entry cannot stop the rest."""
+    stories: list[dict[str, Any]] = []
+    unusable: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for entry in load_sunday_queue(path):
+        try:
+            art = _deserialize_queued_article(entry)
+            _validate_story(art)
+        except Exception as exc:
+            unusable.append(entry)
+            errors.append({
+                "kind": "sunday_queue",
+                "title": str(entry.get("title") or ""),
+                "error": f"{exc.__class__.__name__}: {exc}",
+            })
+            continue
+        stories.append(art)
+    return stories, unusable, errors
+
+
+def clear_sunday_queue(path: Path, keep: list[dict[str, Any]] | None = None) -> None:
+    atomic_write_json(path, {"items": keep or []})
 
 
 def _resolve_issue_number(
@@ -2975,12 +3097,24 @@ def _resolve_issue_number(
 # ---------------------------------------------------------------------------
 
 
+def _replace_surrogates(value: Any) -> Any:
+    """Replace lone surrogates, which JSON allows but no file or terminal can encode."""
+    if isinstance(value, str):
+        return value.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, list):
+        return [_replace_surrogates(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _replace_surrogates(v) for k, v in value.items()}
+    return value
+
+
 def _load_manifest(manifest_arg: str) -> tuple[list[Any], dict[str, Any]]:
     if manifest_arg == "-":
         manifest = json.load(sys.stdin)
     else:
         with Path(manifest_arg).open("r", encoding="utf-8") as fh:
             manifest = json.load(fh)
+    manifest = _replace_surrogates(manifest)
     if isinstance(manifest, dict) and isinstance(manifest.get("items"), list):
         meta = {k: v for k, v in manifest.items() if k != "items"}
         return manifest["items"], meta
@@ -3136,11 +3270,13 @@ def cmd_convert(args: argparse.Namespace) -> int:
     newspaper_articles: list[dict[str, Any]] = []
     manifest_meta: dict[str, Any] = {}
     single_input = (not newspaper_mode) and len(inputs) == 1 and not args.manifest and not args.rss
+    unusable_queue: list[dict[str, Any]] = []
 
     if sunday_mode:
         try:
-            for entry in load_sunday_queue(sunday_queue_path):
-                newspaper_articles.append(_deserialize_queued_article(entry))
+            stories, unusable_queue, queue_errors = read_sunday_queue_stories(sunday_queue_path)
+            newspaper_articles.extend(stories)
+            errors.extend({"input": str(sunday_queue_path), **err} for err in queue_errors)
         except Exception as exc:
             errors.append({"input": str(sunday_queue_path), "error": f"{exc.__class__.__name__}: {exc}"})
 
@@ -3172,7 +3308,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 date = ("" if newspaper_mode else args.date) or article["date"]
                 source = args.source or article["source"]
                 if newspaper_mode:
-                    newspaper_articles.append({
+                    story = {
                         "title": title,
                         "author": author,
                         "source": source,
@@ -3182,7 +3318,9 @@ def cmd_convert(args: argparse.Namespace) -> int:
                         "body_xhtml": article["body_xhtml"],
                         "word_count": word_count,
                         "images": article.get("images") or [],
-                    })
+                    }
+                    _validate_story(story)
+                    newspaper_articles.append(story)
                     continue
 
                 epub_path = unique_epub_path(out_dir, title, used_paths, overwrite=args.overwrite)
@@ -3307,7 +3445,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 continue
 
             if newspaper_mode:
-                newspaper_articles.append({
+                story = {
                     "title": title,
                     "author": author,
                     "source": source,
@@ -3317,7 +3455,9 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     "body_xhtml": body_xhtml,
                     "word_count": word_count,
                     "images": collector.list_images(),
-                })
+                }
+                _validate_story(story)
+                newspaper_articles.append(story)
                 continue
 
             epub_path = unique_epub_path(out_dir, title, used_paths, overwrite=args.overwrite)
@@ -3381,6 +3521,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                 if not art.get("tldr") and cli_tldr:
                     art["tldr"] = cli_tldr
                 if newspaper_mode:
+                    _validate_story(art)
                     newspaper_articles.append(art)
                 else:
                     epub_path = unique_epub_path(out_dir, art["title"], used_paths, overwrite=args.overwrite)
@@ -3462,7 +3603,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
             issue_number=issue_number,
         )
         if sunday_mode and not dry_run:
-            clear_sunday_queue(sunday_queue_path)
+            clear_sunday_queue(sunday_queue_path, keep=unusable_queue)
         if state_file_arg and sent_data is not None and issue_number is not None and not dry_run:
             prev_issue = int(sent_data.get("issue_number") or 0)
             if issue_number > prev_issue:
@@ -3598,10 +3739,12 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     errors: list[dict[str, Any]] = list(feed_errors)
     used_paths: set[Path] = set()
 
+    unusable_queue: list[dict[str, Any]] = []
     if sunday_mode:
         try:
-            for entry in load_sunday_queue(sunday_queue_path):
-                q_art = _deserialize_queued_article(entry)
+            stories, unusable_queue, queue_errors = read_sunday_queue_stories(sunday_queue_path)
+            errors.extend(queue_errors)
+            for q_art in stories:
                 q_meta = q_art.get("metadata") or _build_record_metadata(q_art, q_art["title"])
                 if index.duplicate_reason(q_meta, kind="content"):
                     continue
@@ -3626,20 +3769,20 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             errors.append({"index": idx, "title": item.get("title"), "error": f"Unknown kind: {kind!r}"})
             continue
 
-        dup_reason = index.duplicate_reason(item, kind=kind)
-        if dup_reason:
-            skipped_duplicate.append({
-                "kind": kind,
-                "title": item.get("title") or "",
-                "url": item.get("url") or "",
-                "bookmark_id": item.get("bookmark_id") or "",
-                "email_message_id": item.get("email_message_id") or "",
-                "attachment_id": item.get("attachment_id") or "",
-                "reason": f"duplicate ({dup_reason})",
-            })
-            continue
-
         try:
+            dup_reason = index.duplicate_reason(item, kind=kind)
+            if dup_reason:
+                skipped_duplicate.append({
+                    "kind": kind,
+                    "title": item.get("title") or "",
+                    "url": item.get("url") or "",
+                    "bookmark_id": item.get("bookmark_id") or "",
+                    "email_message_id": item.get("email_message_id") or "",
+                    "attachment_id": item.get("attachment_id") or "",
+                    "reason": f"duplicate ({dup_reason})",
+                })
+                continue
+
             if kind in {"url", "content"}:
                 collector = ImageCollector(enabled=fetch_images, timeout=img_timeout)
                 art, skip_reason, err_reason = _extract_manifest_article(
@@ -3665,6 +3808,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
                 if not art.get("tldr") and cli_tldr:
                     art["tldr"] = cli_tldr
 
+                _validate_story(art)
                 meta = _build_record_metadata(item, art["title"])
                 index.add(meta)
 
@@ -3790,7 +3934,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
             issue_number=issue_number,
         )
         if sunday_mode and not dry_run:
-            clear_sunday_queue(sunday_queue_path)
+            clear_sunday_queue(sunday_queue_path, keep=unusable_queue)
 
         total_words = sum(int(a.get("word_count") or 0) for a in newspaper_articles)
         bundle_ready: dict[str, Any] = {
@@ -3937,6 +4081,14 @@ def cmd_fetch_rss(args: argparse.Namespace) -> int:
             "errors": errors,
         }, ensure_ascii=False))  # pragma: allowlist secret
     return 1 if len(errors) == len(feeds) else 0
+
+
+def _add_network_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--allow-private-network",
+        action="store_true",
+        help="Also fetch from local and private network addresses, e.g. a feed reader on your LAN",
+    )
 
 
 def _add_feed_args(parser: argparse.ArgumentParser) -> None:
@@ -4086,6 +4238,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_edition_args(p_conv)
     _add_feed_args(p_conv)
+    _add_network_args(p_conv)
     p_conv.set_defaults(func=cmd_convert)
 
     p_state = sub.add_parser("state", help="Print known IDs and URLs from the state JSON file")
@@ -4146,6 +4299,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_edition_args(p_prep)
     _add_feed_args(p_prep)
+    _add_network_args(p_prep)
     p_prep.set_defaults(func=cmd_prepare)
 
     p_rec = sub.add_parser("record", help="Record delivered items in the state JSON file (idempotent)")
@@ -4193,6 +4347,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_rss.add_argument("--timeout", type=int, default=25, help="HTTP timeout in seconds (default: 25)")
     _add_feed_args(p_rss)
+    _add_network_args(p_rss)
     p_rss.set_defaults(func=cmd_fetch_rss)
 
     return parser
@@ -4201,6 +4356,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    global ALLOW_PRIVATE_NETWORK
+    ALLOW_PRIVATE_NETWORK = bool(getattr(args, "allow_private_network", False))
     return args.func(args)
 
 

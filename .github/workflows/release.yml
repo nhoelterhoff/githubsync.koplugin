@@ -18,6 +18,9 @@ jobs:
   release:
     name: release
     runs-on: ubuntu-latest
+    # Waits for a maintainer's approval. Settings > Environments > release
+    # names the required reviewer.
+    environment: release
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -55,8 +58,14 @@ jobs:
             echo "ERROR: $GITHUB_SHA is not on main" >&2
             exit 1
           fi
-          if TAGGED=$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}") && [ "$TAGGED" != "$GITHUB_SHA" ]; then
-            echo "ERROR: $TAG already points to another commit" >&2
+          # Only an admin can create v* tags (tag ruleset), so the tag has to
+          # exist before this runs.
+          if ! TAGGED=$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}"); then
+            echo "ERROR: push the $TAG tag first; this workflow does not create tags" >&2
+            exit 1
+          fi
+          if [ "$TAGGED" != "$GITHUB_SHA" ]; then
+            echo "ERROR: $TAG does not point to $GITHUB_SHA" >&2
             exit 1
           fi
 
@@ -97,15 +106,9 @@ jobs:
           VERSIONED_ZIP="dist/githubsync.koplugin-${TAG}.zip"
           GENERIC_ZIP="dist/githubsync.koplugin.zip"
 
-          if ! git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
-            git tag "$TAG" "$GITHUB_SHA"
-            git push origin "refs/tags/${TAG}"
-          fi
-
+          # Releases are immutable: assets cannot be replaced afterwards.
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$VERSIONED_ZIP" "$GENERIC_ZIP" --clobber
-          else
-            gh release create "$TAG" "$VERSIONED_ZIP" "$GENERIC_ZIP" \
-              --title "$TAG" \
-              --generate-notes
+            echo "ERROR: a release for $TAG already exists; release a new version" >&2
+            exit 1
           fi
+          gh release create "$TAG" "$VERSIONED_ZIP" "$GENERIC_ZIP"             --verify-tag             --title "$TAG"             --generate-notes
