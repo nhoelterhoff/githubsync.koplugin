@@ -69,3 +69,11 @@ This writes `dist/githubsync.koplugin.zip` with `githubsync.koplugin/` at the zi
 - Ensure `lua5.4 tests/run.lua`, `luajit tests/run.lua`, `luacheck githubsync.koplugin tests`, and `sh scripts/package.sh` all pass locally.
 - Never commit real tokens, `githubsync_config.lua`, or `githubsync_auth.json`.
 - Update `README.md` and `config.example.lua` when adding or changing user-facing features. Release notes are auto-generated on [GitHub Releases](https://github.com/nhoelterhoff/githubsync.koplugin/releases) from merged PRs.
+
+## Releasing (maintainers)
+
+1. Merge the version bump in `githubsync.koplugin/_meta.lua` into `main`.
+2. As an admin, tag that commit and push the tag: `git tag vX.Y.Z <commit> && git push origin vX.Y.Z`. Only admins can create, move or delete `v*` tags.
+3. Approve the run of the Release workflow. It waits for approval in the `release` environment.
+
+Releases are immutable once published: fix a bad one by releasing a new version.
