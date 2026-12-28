@@ -34,6 +34,7 @@ Config.DEFAULTS = {
     archive_path = "archive",
     archive_percent_threshold = 0.95,
     sync_highlights = true,
+    sync_progress = false, -- Opt in to per-device EPUB positions in metadata/progress/.
     sync_notes = true,
     auto_sync_notes = true,
     sync_stats = true,
@@ -168,6 +169,7 @@ function Config.normalize(raw, opts)
     cfg.sync_highlights = as_bool(raw.sync_highlights, cfg.sync_highlights)
     cfg.sync_notes = as_bool(raw.sync_notes, cfg.sync_notes)
     cfg.auto_sync_notes = as_bool(raw.auto_sync_notes, cfg.auto_sync_notes)
+    cfg.sync_progress = as_bool(raw.sync_progress, cfg.sync_progress)
     cfg.sync_stats = as_bool(raw.sync_stats, cfg.sync_stats)
     cfg.auto_sync = as_bool(raw.auto_sync, cfg.auto_sync)
     cfg.min_sync_interval_sec = as_number(raw.min_sync_interval_sec, cfg.min_sync_interval_sec)
@@ -216,6 +218,7 @@ function Config.apply_overrides(cfg, overrides)
         "sync_highlights",
         "sync_notes",
         "auto_sync_notes",
+        "sync_progress",
         "sync_stats",
         "download_dir",
         "min_sync_interval_sec",

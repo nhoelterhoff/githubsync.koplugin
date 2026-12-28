@@ -2227,6 +2227,8 @@ local function with_plugin(fn)
         ["ui/uimanager"] = UIManager,
         ["ui/widget/infomessage"] = widget_class("info"),
         ["ui/widget/notification"] = widget_class("toast"),
+        ["ui/widget/confirmbox"] = widget_class("confirm"),
+        ["ui/event"] = {new = function(_, action, value) return {action = action, value = value} end},
         ["ui/widget/inputdialog"] = widget_class("input"),
         ["ui/widget/pathchooser"] = widget_class("path"),
         ["datastorage"] = {},
@@ -2966,6 +2968,78 @@ local function test_device_flow_qr_size()
 end
 
 -- Run
+local function test_reading_progress()
+    local name = "cross-device EPUB progress, offline recovery, edition isolation and resume"
+    local Progress = require("reading_progress")
+    local mock = MockGitHub:new()
+    mock:put_local("epubs/Books/test.epub", "Book")
+    local engine, cfg, dir, settings = make_engine(tempdir(), mock, {sync_progress = true})
+    assert(engine:sync().ok)
+    local file = Fs.join(settings, "githubsync_progress.json")
+    local first = Progress.open(engine, file)
+    local path = Fs.join(dir, "Books/test.epub")
+    local sha = assert(first:edition(path))
+    assert(not first:edition("/outside/test.epub"))
+    local now = os.time()
+    first:record(sha, 0.6, "/body/DocFragment[2]/body/p[1]", now - 60)
+    mock.fail_put = true
+    assert(not first:flush())
+    mock.fail_put = false
+    first = Progress.open(engine, file)
+    assert(first:flush())
+    local count = #mock.requests
+    first:record(sha, 0.6, "/body/DocFragment[2]/body/p[1]", now)
+    assert(first:flush() and #mock.requests == count)
+    assert(not first:latest(sha, true))
+    local second = Progress.open(engine, Fs.join(settings, "second.json"))
+    local other = assert(second:latest(sha))
+    assert(other.timestamp == now - 60 and other.source == "KOReader")
+    local action, xp = Progress.target({isXPointerInDocument = function() return true end}, other)
+    assert(action == "GotoXPointer" and xp == other.xpointer)
+    second:review(sha, other.timestamp)
+    assert(not second:latest(sha))
+    assert(second:latest(sha, true))
+    second:record(sha, 0.4, "/body/p", now - 30)
+    assert(second:flush())
+    assert(first:latest(sha).progress == 0.4)
+    local root = "metadata/progress/" .. sha .. "/"
+    local record = {schema = 1, source = "iPhone", contentSHA = sha, timestamp = now,
+        passage = "A passage long enough to match.", progress = 0.7}
+    mock:put_local(root .. "ab-cd.json", Json.encode(record))
+    record.contentSHA = "wrong"
+    record.timestamp = now + 10
+    mock:put_local(root .. "aaa.json", Json.encode(record))
+    mock:put_local(root .. "bbb.json", "bad json")
+    local phone = assert(first:latest(sha))
+    assert(phone.progress == 0.7 and phone.source == "iPhone")
+    local hits = {{start = "/body/p[3]"}}
+    local doc = {file = path, findAllText = function() return hits end}
+    assert(Progress.target(doc, phone) == "GotoXPointer")
+    hits[2] = {start = "/body/p[5]"}
+    assert(Progress.target(doc, phone) == "GotoPercent")
+    local success, err = with_plugin(function(plugin, ui)
+        local event
+        plugin.ui = {document = doc, rolling = {
+            getLastProgress = function() return "/body/p[2]" end,
+            getLastPercent = function() return 0.2 end,
+        }, handleEvent = function(_, e) event = e end}
+        plugin.loadConfig = function() return cfg end
+        plugin.makeEngine = function() return engine end
+        package.loaded["datastorage"].getSettingsDir = function() return settings end
+        plugin:syncProgress(true, true)
+        assert(not event and #ui.open == 1)
+        ui.open[1].ok_callback()
+        assert(event and event.action == "GotoPercent" and event.value == 70)
+        plugin:saveProgress()
+        assert(not Progress.open(engine, file):latest(sha))
+    end)
+    assert(success, err)
+    cfg.branch = "different"
+    assert(not next(Progress.open(engine, file).books))
+    ok(name)
+end
+
+test_reading_progress()
 test_config_defaults_and_override()
 test_config_plugin_fallback()
 test_base64()

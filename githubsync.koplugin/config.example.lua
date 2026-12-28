@@ -77,6 +77,7 @@ return {
 
     -- Upload Markdown highlights and raw metadata sidecars.
     sync_highlights = true,
+    sync_progress = false, -- Opt in to per-device EPUB positions in metadata/progress/.
 
     -- Keep one Markdown file per book with highlights and notes in notes_path.
     sync_notes = true,

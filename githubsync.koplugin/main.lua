@@ -23,6 +23,7 @@ local Auth = require("auth")
 local Compat = require("compat")
 local Config = require("config")
 local GitHubAPI = require("github_api")
+local ReadingProgress = require("reading_progress")
 local ProgressDialog = require("progress_dialog")
 local SyncEngine = require("sync_engine")
 local Updater = require("updater")
@@ -138,6 +139,7 @@ function GitHubSync:getOverrides()
         sync_highlights = self.settings:readSetting("sync_highlights"),
         sync_notes = self.settings:readSetting("sync_notes"),
         auto_sync_notes = self.settings:readSetting("auto_sync_notes"),
+        sync_progress = self.settings:readSetting("sync_progress"),
         sync_stats = self.settings:readSetting("sync_stats"),
         download_dir = self.settings:readSetting("download_dir"),
     }
@@ -460,6 +462,7 @@ function GitHubSync:runSync(opts)
         return
     end
 
+    if opts.manual then safe_call(self.syncProgress, self, true) end
     self.syncing = true
     local sync_progress = {
         title = _("GitHub Sync"),
@@ -805,7 +808,93 @@ local function after_saving(module, method, on_saved)
     end
 end
 
+function GitHubSync:progressStore()
+    local cfg = self:loadConfig()
+    if not cfg or not cfg.sync_progress or not Config.is_configured(cfg) then return end
+    local engine = self:makeEngine()
+    if engine then
+        return ReadingProgress.open(engine, Fs.join(DataStorage:getSettingsDir(), "githubsync_progress.json"))
+    end
+end
+
+-- Merely opening a book must not promote a stale local position over a newer remote one.
+function GitHubSync:captureProgress(store, baseline)
+    local rolling = self.ui and self.ui.rolling
+    if not rolling or not store then return end
+    local sha = store:edition(self:currentDocPath())
+    if not sha then return end
+    local xp = rolling:getLastProgress()
+    local fraction = rolling:getLastPercent()
+    local previous = self.progress_location
+    if previous and (previous.sha ~= sha or previous.scope ~= store.scope) then return end
+    if not baseline and (not previous or previous.xp ~= xp or previous.fraction ~= fraction) then
+        store:record(sha, fraction, xp, os.time())
+    end
+    self.progress_location = {sha = sha, scope = store.scope, xp = xp, fraction = fraction}
+    return sha
+end
+
+function GitHubSync:saveProgress()
+    if self.progress_location then self:captureProgress(self:progressStore()) end
+end
+
+function GitHubSync:syncProgress(manual, opening, closing)
+    local store = self:progressStore()
+    if not store then return end
+    local sha
+    if not closing then sha = self:captureProgress(store, opening) end
+    if not manual and (not store.engine.config.auto_sync or not self:isConnectedSilent()) then return end
+    local api = store.engine:ensure_api()
+    api.timeout, api.maxtime = NOTES_PUSH_TIMEOUT, NOTES_PUSH_MAXTIME
+    local ok, err = store:flush()
+    if not ok then
+        if manual then self:showInfo(T(_("Progress upload failed: %1"), tostring(err))) end
+        return
+    end
+    if not sha then return end
+    local data, failure = store:latest(sha, manual)
+    if not data then
+        if failure and manual then self:showInfo(T(_("Progress check failed: %1"), tostring(failure))) end
+        return
+    end
+    local doc = self.ui.document
+    local action, value = ReadingProgress.target(doc, data)
+    local function review(jump)
+        -- Re-open the queue so a late response cannot undo another save.
+        local fresh = self:progressStore()
+        if not fresh or fresh.scope ~= store.scope or self.ui.document ~= doc then return end
+        fresh:review(sha, data.timestamp)
+        if jump then
+            self.ui:handleEvent(require("ui/event"):new(action, value))
+            self:captureProgress(fresh, true)
+        end
+    end
+    UIManager:show(require("ui/widget/confirmbox"):new{
+        text = T(_("Resume from %1 at about %2%?\n%3"), data.source,
+            math.floor(data.progress * 100 + 0.5), os.date("%Y-%m-%d %H:%M", data.timestamp)),
+        ok_text = _("Resume"),
+        cancel_text = _("Keep current position"),
+        ok_callback = function() safe_call(review, true) end,
+        cancel_callback = function() safe_call(review, false) end,
+    })
+end
+
+function GitHubSync:onSaveSettings()
+    safe_call(self.saveProgress, self)
+end
+
+function GitHubSync:onSuspend()
+    safe_call(self.saveProgress, self)
+end
+
 function GitHubSync:onReaderReady()
+    local doc = self.ui.document
+    self.progress_location = nil
+    if self.ui.rolling then
+        UIManager:scheduleIn(0.5, function()
+            if doc and self.ui.document == doc then safe_call(self.syncProgress, self, false, true) end
+        end)
+    end
     local function on_saved()
         safe_call(self.onAnnotationsModified, self)
     end
@@ -815,6 +904,7 @@ end
 
 function GitHubSync:onNetworkConnected()
     UIManager:scheduleIn(2, function()
+        safe_call(self.syncProgress, self, false)
         safe_call(self.maybeAutoSync, self, "network")
         safe_call(self.pushPendingNotes, self)
     end)
@@ -822,14 +912,18 @@ end
 
 function GitHubSync:onResume()
     UIManager:scheduleIn(3, function()
+        safe_call(self.syncProgress, self, false)
         safe_call(self.maybeAutoSync, self, "resume")
     end)
 end
 
 function GitHubSync:onCloseDocument()
+    safe_call(self.saveProgress, self)
+    self.progress_location = nil
     -- Catches changes made without an event. Costs no request if there are none.
     self:queueNotesPush(self:currentDocPath())
     UIManager:scheduleIn(1, function()
+        safe_call(self.syncProgress, self, false, false, true)
         safe_call(self.maybeAutoSync, self, "close")
     end)
 end
@@ -1444,6 +1538,16 @@ function GitHubSync:buildSettingsMenuItems()
             end,
             callback = function(touchmenu_instance)
                 self:toggleOverride("auto_sync", touchmenu_instance)
+            end,
+        },
+        {
+            text = _("Sync reading progress across devices"),
+            checked_func = function()
+                local cfg = self:loadConfig()
+                return cfg and cfg.sync_progress
+            end,
+            callback = function(touchmenu_instance)
+                self:toggleOverride("sync_progress", touchmenu_instance)
             end,
         },
         {
