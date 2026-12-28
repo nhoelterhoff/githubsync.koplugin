@@ -32,6 +32,7 @@ for file in \
     notes_export.lua \
     sync_engine.lua \
     updater.lua \
+    reading_progress.lua \
     progress_dialog.lua \
     config.example.lua
 do
