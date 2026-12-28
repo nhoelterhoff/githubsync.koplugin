@@ -127,6 +127,9 @@ return {
     good = assert_eq(name .. " epubs_path", cfg.epubs_path, "books") and good
     good = assert_eq(name .. " notes_path default", cfg.notes_path, "notes") and good
     good = assert_eq(name .. " notes default on", cfg.sync_notes and cfg.auto_sync_notes, true) and good
+    good = assert_eq(name .. " progress default on", cfg.sync_progress, true) and good
+    good = assert_eq(name .. " progress opt-out", Config.normalize({sync_progress = false}).sync_progress, false) and good
+    good = assert_eq(name .. " progress menu opt-out", Config.apply_overrides(cfg, {sync_progress = false}).sync_progress, false) and good
     local custom = Config.normalize({ notes_path = "/a/b/", sync_notes = false }) -- pragma: allowlist secret
     good = assert_eq(name .. " notes_path trimmed", custom.notes_path, "a/b") and good
     good = assert_eq(name .. " empty notes_path", Config.normalize({ notes_path = "/" }).notes_path, "notes") and good
@@ -2973,7 +2976,7 @@ local function test_reading_progress()
     local Progress = require("reading_progress")
     local mock = MockGitHub:new()
     mock:put_local("epubs/Books/test.epub", "Book")
-    local engine, cfg, dir, settings = make_engine(tempdir(), mock, {sync_progress = true})
+    local engine, cfg, dir, settings = make_engine(tempdir(), mock)
     assert(engine:sync().ok)
     local file = Fs.join(settings, "githubsync_progress.json")
     local first = Progress.open(engine, file)
