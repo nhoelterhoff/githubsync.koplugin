@@ -4,7 +4,7 @@ GitHub Sync configuration template.
 Zero-USB quickstart (recommended):
   You do not need this file to sign in! Install githubsync.koplugin, restart
   KOReader, and open:
-    Tools → GitHub Sync → Sign in with GitHub
+    Tools → GitHub Sync
   The plugin uses GitHub App Device Flow (with automatic silent token refresh)
   and lets you pick your reading repository directly on the e-reader.
 
@@ -32,7 +32,7 @@ return {
     branch = "main",
 
     -- Optional fine-grained personal access token.
-    -- Omit or leave empty to authenticate via Tools → GitHub Sync → Sign in with GitHub.
+    -- Omit or leave empty to authenticate by signing in with GitHub under Tools → GitHub Sync.
     -- When set, this token takes precedence over Device Flow auth.
     token = "",
 

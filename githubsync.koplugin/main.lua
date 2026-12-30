@@ -16,13 +16,15 @@ local LuaSettings = require("luasettings")
 local NetworkMgr = require("ui/network/manager")
 local logger = require("logger")
 local _ = require("gettext")
-local T = require("ffi/util").template
+local ffiUtil = require("ffi/util")
+local T = ffiUtil.template
 
 -- Plugin directory is on package.path while this file is loading.
 local Auth = require("auth")
 local Compat = require("compat")
 local Config = require("config")
 local GitHubAPI = require("github_api")
+local LibrarySetup = require("library_setup")
 local ReadingProgress = require("reading_progress")
 local ProgressDialog = require("progress_dialog")
 local SyncEngine = require("sync_engine")
@@ -321,7 +323,9 @@ function GitHubSync.formatSyncProgress(info)
     end
     local total = math.max(tonumber(info.total) or 1, 1)
     local current = math.min(math.max(tonumber(info.current) or 0, 0), total)
-    if info.stage == "listing" then
+    if info.stage == "library" then
+        return 0.05 + 0.10 * (current / total), T(_("Filling your library… (%1/%2)"), current, total)
+    elseif info.stage == "listing" then
         return 0.15, _("Listing books…")
     elseif info.stage == "downloading" then
         local fraction = 0.20 + 0.45 * (current / total)
@@ -428,6 +432,41 @@ function GitHubSync:refreshFileBrowser()
     end
 end
 
+--- Finish a library that was just created, or one that was empty when it was selected.
+-- Only a missing first commit stops the sync. Other files that fail are tried again next time.
+function GitHubSync:fillNewLibrary(engine, on_progress)
+    local cfg = engine.config
+    local pending = self.settings and self.settings:readSetting("new_library")
+    if type(pending) ~= "table" or pending.repo ~= cfg.owner .. "/" .. cfg.repo then
+        return true
+    end
+    pending.files = type(pending.files) == "table" and pending.files or {}
+    local api = engine:ensure_api()
+    local opts = {
+        on_progress = on_progress,
+        tmp_path = Fs.join(DataStorage:getSettingsDir(), "githubsync_library.tmp"),
+        sleep = ffiUtil.sleep,
+        save = function(value) self:saveOverride("new_library", value) end,
+    }
+    local ok, err, code = LibrarySetup.start(api, pending, opts)
+    if not ok then
+        if code == 403 then
+            err = SyncEngine.format_write_error(cfg, err, code)
+        end
+        return nil, SyncEngine.format_repo_error(cfg, err)
+    end
+    ok, err = LibrarySetup.add_files(api, pending, opts)
+    if ok then
+        self:saveOverride("new_library", nil)
+    else
+        logger.warn("GitHub Sync: could not add all files:", err)
+        if on_progress then
+            self:showToast(_("Your library is not complete yet. The next sync continues."))
+        end
+    end
+    return true
+end
+
 function GitHubSync:runSync(opts)
     opts = opts or {}
     if self.syncing then
@@ -452,7 +491,7 @@ function GitHubSync:runSync(opts)
         if opts.manual then
             local msg = _(
                 "GitHub Sync is not configured yet.\n\n%1\n\n"
-                .. "Use Tools → GitHub Sync → Sign in with GitHub, "
+                .. "Use Tools → GitHub Sync → Create a new library or Connect my library, "
                 .. "or copy config.example.lua to settings/githubsync_config.lua."
             )
             self:showInfo(T(msg, tostring(cerr)))
@@ -471,6 +510,10 @@ function GitHubSync:runSync(opts)
         formatter = self.formatSyncProgress,
     }
     local ok, result, sync_err = self:runWithProgress(opts.manual, sync_progress, function(on_progress, dialog)
+        local ready, ready_err = self:fillNewLibrary(engine, on_progress)
+        if not ready then
+            return nil, ready_err
+        end
         local res, serr = engine:sync({ manual = opts.manual, reason = opts.reason, on_progress = on_progress })
         if dialog and res and (res.ok or #res.errors > 0) then
             dialog:update(1.0, _("Sync complete"))
@@ -1262,7 +1305,7 @@ function GitHubSync:finishDeviceFlowSignIn(auth)
     else
         self:showToast(_("Signed in to GitHub"))
     end
-    self:openRepoPicker()
+    self:continueSetup()
 end
 
 function GitHubSync:scheduleDeviceFlowPoll(auth, session)
@@ -1313,7 +1356,9 @@ function GitHubSync:scheduleDeviceFlowPoll(auth, session)
     UIManager:scheduleIn(session.interval or Auth.DEFAULT_POLL_INTERVAL, poll)
 end
 
-function GitHubSync:onSignInWithGitHub()
+--- `create` says what follows the sign-in: true makes a new library, false selects one, nil asks.
+function GitHubSync:onSignInWithGitHub(create)
+    self._setup_create = create
     local function start()
         if self._auth_session then
             self:cancelDeviceFlow(true)
@@ -1358,7 +1403,7 @@ function GitHubSync:onSignOut(touchmenu_instance)
     self:showToast(_("Signed out of GitHub"))
 end
 
-function GitHubSync:applySelectedRepo(repo_item)
+function GitHubSync:applySelectedRepo(repo_item, quiet)
     local cfg = self:loadConfig()
     local auth = self:makeAuth(cfg)
     local branch = repo_item.default_branch or "main"
@@ -1383,11 +1428,215 @@ function GitHubSync:applySelectedRepo(repo_item)
         self:saveOverride("branch", nil)
     end
     self:loadConfig()
+    if quiet then
+        return
+    end
     self:showInfo(T(
         _("Selected repository:\n%1 (%2)"),
         repo_item.full_name,
         branch
     ))
+end
+
+--- A dialog with one button per row: { text, callback, keep_open }.
+function GitHubSync:showChoices(title, choices)
+    local ButtonDialog = Compat.try_require("ui/widget/buttondialog")
+    if not ButtonDialog then
+        self:showInfo(title)
+        return
+    end
+    local dialog
+    local rows = {}
+    for i = 1, #choices do
+        local choice = choices[i]
+        rows[i] = { {
+            text = choice[1],
+            callback = function()
+                if not choice.keep_open then
+                    UIManager:close(dialog)
+                end
+                if choice[2] then
+                    choice[2]()
+                end
+            end,
+        } }
+    end
+    rows[#rows + 1] = { { text = _("Cancel"), callback = function() UIManager:close(dialog) end } }
+    dialog = ButtonDialog:new{ title = title, buttons = rows }
+    UIManager:show(dialog)
+end
+
+local function when_online(fn)
+    local ok, err = pcall(function()
+        NetworkMgr:runWhenOnline(function() safe_call(fn) end)
+    end)
+    if not ok then
+        logger.err("GitHub Sync:", err)
+        safe_call(fn)
+    end
+end
+
+--- API client for the signed-in account, or for one of its repositories.
+function GitHubSync:makeAccountApi(repo_item)
+    local cfg = self:loadConfig()
+    if not cfg then
+        return nil
+    end
+    local auth = cfg._auth_mode == "device_flow" and self:makeAuth(cfg) or nil
+    if repo_item then
+        cfg.owner, cfg.repo, cfg.branch = repo_item.owner, repo_item.name, repo_item.default_branch or "main"
+    end
+    return GitHubAPI:new(cfg, nil, auth), cfg
+end
+
+--- First setup starts with what the user wants. Signing in is only a step on the way.
+function GitHubSync:startSetup(create)
+    local cfg = self:loadConfig()
+    if cfg and (cfg.token and cfg.token ~= "" or cfg._has_refresh_token) then
+        self._setup_create = create
+        when_online(function() self:continueSetup() end)
+    else
+        self:onSignInWithGitHub(create)
+    end
+end
+
+function GitHubSync:continueSetup()
+    if self._setup_create == true then
+        self:confirmNewLibrary()
+    elseif self._setup_create == false then
+        self:openRepoPicker()
+    else
+        self:showChoices(_("Where are your books?"), {
+            { _("Create a new library"), function() self:startSetup(true) end },
+            { _("Connect my library"), function() self:startSetup(false) end },
+        })
+    end
+end
+
+function GitHubSync:confirmNewLibrary()
+    self:showChoices(T(_(
+        "Your books and notes live in a private repository of your own on GitHub.\n\n"
+        .. "GitHub Sync creates it for you now, with a few guides in it. "
+        .. "It is called %1, and only you can see it."
+    ), LibrarySetup.NAME), {
+        { _("Create my library"), function() when_online(function() self:createLibrary() end) end },
+        { _("Connect my library instead"), function() self:startSetup(false) end },
+    })
+end
+
+function GitHubSync:createLibrary()
+    self._setup_create = true
+    local api = self:makeAccountApi()
+    if not api then
+        self:showInfo(_("Could not load configuration."))
+        return
+    end
+    self:showToast(_("Creating your library…"))
+    self:forceRePaint()
+    local repo, err, code = api:create_repository(LibrarySetup.NAME, LibrarySetup.DESCRIPTION)
+    if repo then
+        self:selectRepo(repo, true)
+        return
+    end
+    logger.warn("GitHub Sync: could not create the library:", err)
+    err = tostring(err)
+    if code == 422 and err:lower():find("already exists", 1, true) then
+        local repos = api:list_installation_repos() or {}
+        for i = 1, #repos do
+            if repos[i].name == LibrarySetup.NAME then
+                self:showChoices(T(_("You already have a repository called %1."), LibrarySetup.NAME), {
+                    { _("Use it"), function() self:selectRepo(repos[i]) end },
+                })
+                return
+            end
+        end
+        self:showSetupByHand(T(_("You already have a repository called %1. Give GitHub Sync access to it."),
+            LibrarySetup.NAME), true)
+    elseif code == 403 or code == 404 then
+        local own = api:own_installation()
+        local permissions = own and own.permissions
+        if own and type(own.html_url) == "string"
+            and not (type(permissions) == "table" and permissions.repository_creation) then
+            self:showChoices(T(_(
+                "One permission is missing. Open this page, tap Review request and accept the new permission:\n"
+                .. "%1\n\nGitHub's answer: %2"
+            ), (own.html_url:gsub("^https?://", "")), err), {
+                { _("Show QR code"), function() self:showDeviceFlowQR(own.html_url) end, keep_open = true },
+                { _("Try again"), function() when_online(function() self:createLibrary() end) end },
+                { _("Create it on GitHub myself"), function() self:showSetupByHand() end },
+            })
+            return
+        end
+        self:showSetupByHand(T(own == false
+            and _("The GitHub app is not installed in your account yet, so it could not create the repository. "
+                .. "Please do it on GitHub this once.\n\nGitHub's answer: %1")
+            or _("GitHub did not let GitHub Sync create the repository, so please do it there.\n\nGitHub's answer: %1"),
+            err))
+    else
+        self:showInfo(T(_("Could not create your library:\n%1"), err))
+    end
+end
+
+--- The same on GitHub's own pages, without the first step when the repository is `there`.
+function GitHubSync:showSetupByHand(reason, there)
+    local cfg = self:loadConfig()
+    local install_url = Auth.app_install_url(cfg and cfg.github_app_client_id)
+    if install_url == Auth.DEFAULT_GITHUB_APP_URL then
+        install_url = install_url .. "/installations/new"
+    end
+    local text = reason and (reason .. "\n\n") or ""
+    local choices = {}
+    if not there then
+        text = text .. T(_("Create a private repository called %1 on GitHub.\n\n"), LibrarySetup.NAME)
+        choices[1] = { _("QR code: create the repository"),
+            function() self:showDeviceFlowQR(LibrarySetup.NEW_REPO_URL) end, keep_open = true }
+    end
+    text = text .. T(_("Then let GitHub Sync open it. Choose Only select repositories and pick it:\n%1"),
+        (install_url:gsub("^https?://", "")))
+    choices[#choices + 1] = { _("QR code: give access"),
+        function() self:showDeviceFlowQR(install_url) end, keep_open = true }
+    choices[#choices + 1] = { _("I have done this"),
+        function() when_online(function() self:openRepoPicker() end) end }
+    self:showChoices(text, choices)
+end
+
+--- Use a repository. An empty one gets its first file with the next sync, and the guides if it was made for this.
+function GitHubSync:selectRepo(repo_item, made, public_ok)
+    local create = self._setup_create == true
+    if not repo_item.private and not public_ok then
+        local text = T(_("%1 is public. Anyone can see the books and notes in it. "
+            .. "Make it private in its settings on GitHub first."), repo_item.full_name)
+        if create then
+            self:showInfo(text)
+        else
+            self:showChoices(text, {
+                { _("Use it although it is public"), function() self:selectRepo(repo_item, made, true) end },
+            })
+        end
+        return
+    end
+    local empty = made
+    if not made then
+        local api = self:makeAccountApi(repo_item)
+        empty = api and api:is_empty()
+    end
+    if empty then
+        self:saveOverride("new_library", LibrarySetup.pending(repo_item.full_name, create))
+    end
+    local fill = create and empty
+    self:applySelectedRepo(repo_item, fill)
+    self._setup_create = nil
+    if not fill then
+        return
+    end
+    local result = self:runSync({ manual = true })
+    if result and result.ok then
+        self:showInfo(T(
+            _("Your library is ready: %1\n\nThe guides are in %2. Add your own books to the epubs folder on GitHub."),
+            repo_item.full_name,
+            self:loadConfig().download_dir
+        ))
+    end
 end
 
 function GitHubSync:openRepoPicker()
@@ -1404,18 +1653,19 @@ function GitHubSync:openRepoPicker()
 
     self:showToast(_("Loading accessible repositories…"))
     local api = GitHubAPI:new(cfg, nil, auth)
-    local repos, err = api:list_accessible_repos()
+    -- After app sign-in, only installed repositories can be opened. A token has no installations.
+    local repos, err
+    if auth then
+        repos, err = api:list_installation_repos()
+    else
+        repos, err = api:list_accessible_repos()
+    end
     if not repos then
         self:showInfo(T(_("Could not load repositories:\n%1"), tostring(err)))
         return
     end
     if #repos == 0 then
-        local install_url = Auth.install_url_for_display(cfg.github_app_client_id)
-        self:showInfo(T(_(
-            "No repositories are accessible to GitHub Sync yet.\n\n"
-            .. "Install the GitHub Sync app on your reading repository at %1 "
-            .. "(Only select repositories), then try Select repository again."
-        ), install_url))
+        self:showSetupByHand(_("GitHub Sync cannot open any of your repositories yet."), self._setup_create == false)
         return
     end
 
@@ -1430,7 +1680,7 @@ function GitHubSync:openRepoPicker()
                 mandatory = r.private and _("private") or _("public"),
                 callback = function()
                     UIManager:close(picker)
-                    self:applySelectedRepo(r)
+                    self:selectRepo(r)
                 end,
             }
         end
@@ -1455,7 +1705,7 @@ function GitHubSync:openRepoPicker()
                     text = r.full_name,
                     callback = function()
                         UIManager:close(dialog)
-                        self:applySelectedRepo(r)
+                        self:selectRepo(r)
                     end,
                 },
             }
@@ -1668,7 +1918,7 @@ end
 
 function GitHubSync:buildMainMenuItems()
     local cfg = self:loadConfig()
-    local configured = cfg and Config.is_configured(cfg) or false -- pragma: allowlist secret
+    local configured, missing = Config.is_configured(cfg)
     local items = {}
 
     if configured then
@@ -1678,11 +1928,24 @@ function GitHubSync:buildMainMenuItems()
                 self:onSyncNow()
             end,
         }
-    else
+    elseif missing == "GitHub token is not set" then
         items[#items + 1] = {
             text = _("Sign in with GitHub"),
             callback = function()
                 self:onSignInWithGitHub()
+            end,
+        }
+    else
+        items[#items + 1] = {
+            text = _("Create a new library"),
+            callback = function()
+                self:startSetup(true)
+            end,
+        }
+        items[#items + 1] = {
+            text = _("Connect my library"),
+            callback = function()
+                self:startSetup(false)
             end,
         }
     end

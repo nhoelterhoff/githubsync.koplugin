@@ -29,6 +29,8 @@ function MockGitHub:new(opts)
         fail_delete_paths = {},
         deny_put = nil, -- { status, message } returned for every PUT
         requests = {},
+        others = {}, -- full name -> another mock repository
+        account = nil, -- { login, installations, deny_create = { status, body }, installed = { repos } }
     }
     return setmetatable(obj, self)
 end
@@ -57,6 +59,40 @@ function MockGitHub:request(opts)
     }
     local method = opts.method or "GET"
     local url = opts.url or ""
+
+    local other = self.others[url:match("/repos/([^/]+/[^/?]+)") or ""]
+    if other then
+        return other:request(opts)
+    end
+
+    if self.account then
+        local account = self.account
+        if url:match("/user$") then
+            return json_response(200, { login = account.login })
+        elseif url:find("/user/installations?", 1, true) then
+            return json_response(200, { installations = account.installations or {} })
+        elseif url:find("/user/installations/%d+/repositories") then
+            return json_response(200, { repositories = account.installed or {} })
+        elseif url:match("/user/repos$") and method == "POST" then
+            self.requests[#self.requests].create = Json.decode(opts.body)
+            if account.deny_create then
+                return account.deny_create[1], Json.encode(account.deny_create[2])
+            end
+            local body = Json.decode(opts.body)
+            self.owner, self.repo, self.files = account.login, body.name, {}
+            return json_response(201, {
+                name = body.name,
+                full_name = account.login .. "/" .. body.name,
+                owner = { login = account.login },
+                private = body.private,
+                default_branch = self.branch,
+            })
+        elseif url:find("/commits?", 1, true) and next(self.files) then
+            return json_response(200, { { sha = self.commit_sha } })
+        elseif not next(self.files) and (url:find("/commits?", 1, true) or url:find("/git/trees/", 1, true)) then
+            return 409, Json.encode({ message = "Git Repository is empty." })
+        end
+    end
 
     if url:match("/repos/[^/]+/[^/]+$") and method == "GET" then
         return json_response(200, {
@@ -190,7 +226,9 @@ function MockGitHub:request(opts)
         if existing and payload.sha ~= existing.sha then
             return 409, Json.encode({ message = "conflict" })
         end
-        self.requests[#self.requests].put = { path = contents_path, sha = payload.sha, message = payload.message }
+        self.requests[#self.requests].put = {
+            path = contents_path, sha = payload.sha, message = payload.message, branch = payload.branch,
+        }
         self.files[contents_path] = {
             content = content,
             sha = blob_sha(content),

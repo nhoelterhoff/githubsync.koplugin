@@ -2899,16 +2899,22 @@ local function test_tools_menu_pinning_and_slim_menu()
         good = assert_eq(name .. " rd moved to index 1", rd_order.tools[1], "githubsync") and good
         good = assert_eq(name .. " rd no duplicate", #rd_order.tools, 3) and good
 
-        -- 3. Slimmed-down menu when NOT configured: Sign in with GitHub, Check for plugin update, Settings.
+        -- 3. Slimmed-down menu when NOT configured: create, connect, Check for plugin update, Settings.
         plugin.loadConfig = function() return Config.normalize({}) end
         local items = {}
         plugin:addToMainMenu(items)
         good = assert_eq(name .. " sorting_hint tools", items.githubsync.sorting_hint, "tools") and good
         local uncfg_menu = items.githubsync.sub_item_table_func()
-        good = assert_eq(name .. " unconfigured has 3 items", #uncfg_menu, 3) and good
-        good = assert_eq(name .. " unconfigured item 1", uncfg_menu[1].text, "Sign in with GitHub") and good
-        good = assert_contains(name .. " unconfigured item 2", uncfg_menu[2].text_func(), "Check for plugin update") and good
-        good = assert_eq(name .. " unconfigured item 3", uncfg_menu[3].text, "Settings") and good
+        good = assert_eq(name .. " unconfigured has 4 items", #uncfg_menu, 4) and good
+        good = assert_eq(name .. " unconfigured item 1", uncfg_menu[1].text, "Create a new library") and good
+        good = assert_eq(name .. " unconfigured item 2", uncfg_menu[2].text, "Connect my library") and good
+        good = assert_contains(name .. " unconfigured item 3", uncfg_menu[3].text_func(), "Check for plugin update") and good
+        good = assert_eq(name .. " unconfigured item 4", uncfg_menu[4].text, "Settings") and good
+
+        -- With a repository in the config file, only the sign-in is missing.
+        plugin.loadConfig = function() return Config.normalize({ owner = "niklas", repo = "books" }) end
+        good = assert_eq(name .. " prefilled item 1",
+            items.githubsync.sub_item_table_func()[1].text, "Sign in with GitHub") and good
 
         -- 4. Slimmed-down menu when configured: Sync now, Check for plugin update, Settings.
         plugin.loadConfig = function()
@@ -3042,6 +3048,191 @@ local function test_reading_progress()
     ok(name)
 end
 
+local function press(ui, text)
+    for i = #ui.open, 1, -1 do
+        for _, row in ipairs(ui.open[i].buttons or {}) do
+            for _, button in ipairs(row) do
+                if button.text == text then
+                    button.callback()
+                    return
+                end
+            end
+        end
+    end
+    error("no button called " .. text)
+end
+
+-- fn(plugin, ui, mock, saved) with a signed-in user who has no library yet.
+local function with_setup(fn)
+    local LibrarySetup = require("library_setup")
+    local tmp = tempdir()
+    local mock = MockGitHub:new()
+    mock.account = { login = "reader", installations = {
+        { id = 1, account = { login = "reader" }, permissions = { contents = "write", repository_creation = "write" },
+            html_url = "https://github.com/settings/installations/1" },
+    } }
+    local pagefold = MockGitHub:new()
+    for _, file in ipairs(LibrarySetup.FILES) do
+        pagefold:put_local(file.source, (file.book and "PK " or "text ") .. file.source)
+    end
+    mock.others["nhoelterhoff/pagefold"] = pagefold
+    local settings = Fs.join(tmp, "settings")
+    Fs.mkdir_p(settings)
+    local original_new = GitHubAPI.new
+    GitHubAPI.new = function(class, cfg, http, auth)
+        return original_new(class, cfg, http or function(o) return mock:request(o) end, auth)
+    end
+    local success, err = with_plugin(function(plugin, ui)
+        package.loaded["ui/widget/buttondialog"] = {
+            new = function(_, o)
+                o.kind, o.text = "buttons", o.title
+                return o
+            end,
+        }
+        package.loaded["ffi/util"].sleep = function() end
+        package.loaded["datastorage"].getSettingsDir = function() return settings end
+        local saved = {}
+        plugin.settings = {
+            readSetting = function(_, key) return saved[key] end,
+            saveSetting = function(_, key, value) saved[key] = Json.decode(Json.encode({ value }))[1] end,
+            delSetting = function(_, key) saved[key] = nil end,
+            flush = function() end,
+        }
+        plugin.path = Fs.join(tmp, "plugin")
+        plugin.state_path = Fs.join(settings, "state.json")
+        plugin.settings_file = Fs.join(settings, "githubsync.lua")
+        plugin.loadConfig = function(self)
+            self.config = Config.normalize({
+                token = "github_pat_test", download_dir = Fs.join(tmp, "Daily"), auto_update = false,
+                owner = saved.owner, repo = saved.repo, branch = saved.branch, sync_stats = false,
+            })
+            return self.config
+        end
+        fn(plugin, ui, mock, saved, tmp)
+    end)
+    package.loaded["ui/widget/buttondialog"] = nil
+    GitHubAPI.new = original_new
+    Fs.remove_tree(tmp)
+    assert(success, err)
+end
+
+local function run_setup_test(name, fn)
+    local success, err = pcall(with_setup, fn)
+    if success then ok(name) else fail(name, tostring(err)) end
+end
+
+local function created(mock)
+    for _, request in ipairs(mock.requests) do
+        if request.create then return request.create end
+    end
+end
+
+local function test_new_library()
+    local LibrarySetup = require("library_setup")
+    run_setup_test("a new library is private and starts with the agent files and guides", function(plugin, ui, mock, saved, tmp)
+        plugin:startSetup(true)
+        assert(not created(mock), "nothing may be created before the user agrees")
+        press(ui, "Create my library")
+        local request = assert(created(mock))
+        assert(request.name == "my-library" and request.private == true)
+        assert(saved.owner == "reader" and saved.repo == "my-library" and saved.new_library == nil)
+        local puts = {}
+        for _, r in ipairs(mock.requests) do puts[#puts + 1] = r.put end
+        assert(puts[1].path == "epubs/README.md" and puts[1].branch == nil, "the first commit names no branch")
+        assert(#puts == #LibrarySetup.FILES + 1)
+        for i, file in ipairs(LibrarySetup.FILES) do
+            assert(puts[i + 1].path == (file.path or "epubs/" .. file.book) and puts[i + 1].branch == "main")
+            assert(mock:get(puts[i + 1].path) == mock.others["nhoelterhoff/pagefold"]:get(file.source))
+            assert(not file.book or Fs.is_file(Fs.join(tmp, "Daily", file.book)), "guide is not on the device")
+        end
+        for _, r in ipairs(mock.others["nhoelterhoff/pagefold"].requests) do
+            assert(not r.headers["Authorization"], "the token must not be used for the public files")
+        end
+        assert(ui.shown[#ui.shown]:find("Your library is ready: reader/my-library", 1, true))
+
+        -- A deleted guide does not come back.
+        mock.files["epubs/Reading in Pagefold.epub"] = nil
+        assert(plugin:runSync({ manual = true }).ok)
+        assert(not mock:get("epubs/Reading in Pagefold.epub"))
+    end)
+
+    run_setup_test("an interrupted library setup continues with the next sync", function(plugin, ui, mock, saved)
+        mock.fail_put_paths["epubs/Your Library on GitHub.epub"] = true
+        plugin:startSetup(true)
+        press(ui, "Create my library")
+        assert(#saved.new_library.files == 2 and saved.new_library.started)
+        assert(mock:get("epubs/Reading in Pagefold.epub"))
+        mock.fail_put_paths = {}
+        mock:put_local("AGENTS.md", "mine")
+        assert(plugin:runSync({ manual = false }).ok)
+        assert(saved.new_library == nil and mock:get("epubs/The Daily Edition - Sample.epub"))
+        assert(mock:get("AGENTS.md") == "mine")
+    end)
+
+    run_setup_test("a file that Pagefold no longer has does not block the library", function(plugin, ui, mock, saved)
+        mock.others["nhoelterhoff/pagefold"].files["app/library/CLAUDE.md"] = nil
+        plugin:startSetup(true)
+        press(ui, "Create my library")
+        assert(saved.new_library == nil and not mock:get("CLAUDE.md"))
+        assert(mock:get("epubs/The Daily Edition - Sample.epub"))
+    end)
+
+    run_setup_test("a refused library shows GitHub's answer and a way on", function(plugin, ui, mock, saved)
+        local account = mock.account
+        account.deny_create = { 403, { message = "Resource not accessible by integration" } }
+        plugin:startSetup(true)
+        press(ui, "Create my library")
+        local text = ui.shown[#ui.shown]
+        assert(text:find("Resource not accessible by integration", 1, true) and text:find("do it there", 1, true), text)
+
+        account.installations[1].permissions.repository_creation = nil
+        plugin:createLibrary()
+        text = ui.shown[#ui.shown]
+        assert(text:find("One permission is missing", 1, true) and text:find("github.com/settings/installations/1", 1, true), text)
+
+        account.installations = {}
+        plugin:createLibrary()
+        assert(ui.shown[#ui.shown]:find("not installed in your account", 1, true), ui.shown[#ui.shown])
+
+        account.deny_create = { 422, { message = "Repository creation failed.",
+            errors = { { message = "name already exists on this account" } } } }
+        plugin:createLibrary()
+        assert(ui.shown[#ui.shown]:find("already have a repository called my-library", 1, true))
+        account.deny_create = { 422, { message = "Repository creation failed.", errors = { { message = "Some reason" } } } }
+        plugin:createLibrary()
+        assert(ui.shown[#ui.shown]:find("Some reason", 1, true))
+        assert(saved.repo == nil and saved.new_library == nil)
+    end)
+
+    run_setup_test("connecting a repository adds no guides and warns about public ones", function(plugin, ui, mock, saved)
+        local repo = { full_name = "reader/books", owner = "reader", name = "books", private = false, default_branch = "main" }
+        mock:put_local("epubs/mine.epub", "PK mine")
+        plugin._setup_create = false
+        plugin:selectRepo(repo)
+        assert(saved.repo == nil and ui.shown[#ui.shown]:find("reader/books is public", 1, true))
+        press(ui, "Use it although it is public")
+        assert(saved.repo == "books" and saved.new_library == nil)
+        assert(plugin:runSync({ manual = true }).downloaded == 1)
+        assert(not mock:get("AGENTS.md") and not mock:get("epubs/README.md"))
+
+        -- An empty one only gets the folder, without which neither app can list it.
+        mock.files = {}
+        repo.private = true
+        plugin:selectRepo(repo)
+        assert(plugin:runSync({ manual = true }).ok)
+        assert(mock:get("epubs/README.md") and not mock:get("AGENTS.md"))
+
+        -- A library made by hand has to be private too, and then gets everything.
+        mock.files, repo.private, plugin._setup_create = {}, false, true
+        plugin:selectRepo(repo)
+        assert(not mock:get("epubs/README.md"))
+        repo.private = true
+        plugin:selectRepo(repo)
+        assert(mock:get("AGENTS.md") and mock:get("epubs/Reading in Pagefold.epub"))
+    end)
+end
+
+test_new_library()
 test_reading_progress()
 test_config_defaults_and_override()
 test_config_plugin_fallback()

@@ -11,6 +11,8 @@ Set up a private GitHub reading repository, install the plugin over USB, and ver
 
 Ask for the user's GitHub username and a repository name, for example `<user>/koreader-library`. If the repository is missing or empty, offer to create it as **private**, with a short `README.md` and `epubs/.gitkeep` as the first commit. The plugin creates `archive/`, `highlights/`, `metadata/`, `notes/` and `stats/` itself.
 
+Without existing books, the user can also skip this step and tap **Create a new library** on the device in Step 6. That makes a private `my-library` repository with a few guides in it.
+
 ## Step 2: Import existing books (optional)
 
 Ask where the user keeps books (a folder, Calibre, cloud drive, or the reader) and offer to copy them into `epubs/`.
@@ -79,7 +81,7 @@ Ask the user to connect it over USB, then check the usual mount points:
 
 1. Safely eject the e-reader and restart KOReader fully.
 2. Install the [GitHub App](https://github.com/apps/koreader-github-sync/installations/new) with **Only select repositories** → `<owner>/<repo>`. Without it, private repositories return `HTTP 404` even after sign-in. Skip steps 2 and 3 when using a token.
-3. On the device, open **Tools → GitHub Sync → Sign in with GitHub**, scan the QR code (or open `github.com/login/device`), and enter the code. Pick the repository if it was not prefilled.
+3. On the device, open **Tools → GitHub Sync** and tap **Sign in with GitHub**, or **Connect my library** if the repository was not prefilled. Scan the QR code (or open `github.com/login/device`), enter the code, and pick the repository if asked.
 4. Run **Settings → Diagnostics → Test connection**, then **Sync now**.
 5. Highlight a sentence in a synced book, wait about 10 seconds, and check `notes/` on GitHub.
 

@@ -33,6 +33,7 @@ for file in \
     sync_engine.lua \
     updater.lua \
     reading_progress.lua \
+    library_setup.lua \
     progress_dialog.lua \
     config.example.lua
 do
