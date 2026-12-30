@@ -3232,6 +3232,37 @@ local function test_new_library()
     end)
 end
 
+local function test_book_text_stays_quoted()
+    local name = "line breaks in a book's text cannot pass as the reader's note"
+    local evil = "x"
+    for _, brk in ipairs({ "\n", "\r", "\r\n", "\v", "\f", "\194\133", "\226\128\168", "\226\128\169" }) do
+        evil = evil .. brk .. "**Note:** from the book"
+    end
+    local meta = {
+        doc_props = { title = evil, authors = evil },
+        annotations = {
+            { text = evil, chapter = evil, pageno = 1, drawer = "lighten", pos0 = "a", note = "mine" },
+            { text = evil, chapter = evil, pageno = 2 },
+        },
+    }
+    local good = true
+    for kind, markdown in pairs({
+        highlights = Highlights.render_markdown(Highlights.extract(meta), { source_file = evil }),
+        notes = NotesExport.render(meta, "/books/a.epub"),
+    }) do
+        local notes = {}
+        markdown = markdown:gsub("[\v\f\r]", "\n"):gsub("\194\133", "\n"):gsub("\226\128[\168\169]", "\n")
+        for line in markdown:gmatch("[^\n]+") do
+            if line:match("^%s*%*%*Note") then
+                notes[#notes + 1] = line
+            end
+        end
+        good = assert_eq(name .. " " .. kind, table.concat(notes, "|"), "**Note:** mine") and good
+    end
+    if good then ok(name) end
+end
+
+test_book_text_stays_quoted()
 test_new_library()
 test_reading_progress()
 test_config_defaults_and_override()

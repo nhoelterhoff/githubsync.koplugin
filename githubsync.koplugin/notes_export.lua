@@ -21,7 +21,7 @@ local function text_or_nil(value)
     if type(value) ~= "string" then
         return nil
     end
-    value = value:gsub("\r\n", "\n"):gsub("\r", "\n"):gsub("[ \t]+\n", "\n")
+    value = Highlights.normalize_breaks(value):gsub("[ \t]+\n", "\n")
     value = value:match("^%s*(.-)%s*$")
     return value ~= "" and value or nil
 end
