@@ -248,18 +248,28 @@ function Highlights.extract(meta)
     }
 end
 
+--- Turn everything that some tool shows as a line break into \n, so that quoted text stays quoted:
+-- also \v, \f, U+0085, U+2028 and U+2029 (here as UTF-8 bytes).
+function Highlights.normalize_breaks(text)
+    return (text:gsub("\r\n", "\n"):gsub("[\r\v\f]", "\n"):gsub("\194\133", "\n"):gsub("\226\128[\168\169]", "\n"))
+end
+
 local function md_escape(text)
-    text = tostring(text or "")
-    text = text:gsub("\r\n", "\n"):gsub("\r", "\n")
-    return text
+    return Highlights.normalize_breaks(tostring(text or ""))
+end
+
+-- The book sets its title, author and chapter names. A line break in one must not start a line
+-- of its own, which could pass as the reader's note.
+local function md_line(text)
+    return (md_escape(text):gsub("%s+", " "))
 end
 
 function Highlights.render_markdown(extracted, extra)
     extra = extra or {}
     local lines = {}
-    lines[#lines + 1] = "# " .. md_escape(extracted.title)
+    lines[#lines + 1] = "# " .. md_line(extracted.title)
     lines[#lines + 1] = ""
-    lines[#lines + 1] = "- **Author:** " .. md_escape(extracted.author)
+    lines[#lines + 1] = "- **Author:** " .. md_line(extracted.author)
     if extracted.percent_finished then
         local pct = tonumber(extracted.percent_finished)
         if pct then
@@ -270,13 +280,13 @@ function Highlights.render_markdown(extracted, extra)
         end
     end
     if extracted.summary and extracted.summary.status then
-        lines[#lines + 1] = "- **Status:** " .. md_escape(extracted.summary.status)
+        lines[#lines + 1] = "- **Status:** " .. md_line(extracted.summary.status)
     end
     if extra.source_file then
-        lines[#lines + 1] = "- **File:** " .. md_escape(extra.source_file)
+        lines[#lines + 1] = "- **File:** " .. md_line(extra.source_file)
     end
     if extra.exported_at then
-        lines[#lines + 1] = "- **Exported:** " .. md_escape(extra.exported_at)
+        lines[#lines + 1] = "- **Exported:** " .. md_line(extra.exported_at)
     end
     lines[#lines + 1] = ""
 
@@ -302,7 +312,7 @@ function Highlights.render_markdown(extracted, extra)
             local chapter = item.chapter or "Unknown chapter"
             if chapter ~= current_chapter then
                 current_chapter = chapter
-                lines[#lines + 1] = "### " .. md_escape(chapter)
+                lines[#lines + 1] = "### " .. md_line(chapter)
                 lines[#lines + 1] = ""
             end
             if item.quote then
@@ -353,9 +363,10 @@ function Highlights.render_markdown(extracted, extra)
                 bits[#bits + 1] = item.datetime
             end
             local label = #bits > 0 and table.concat(bits, " · ") or "Bookmark"
-            lines[#lines + 1] = "- " .. md_escape(label)
+            lines[#lines + 1] = "- " .. md_line(label)
             if item.note then
-                lines[#lines + 1] = "  - " .. md_escape(item.note)
+                -- KOReader fills this with the chapter name when there is no note.
+                lines[#lines + 1] = "  - " .. md_line(item.note)
             end
         end
         lines[#lines + 1] = ""
