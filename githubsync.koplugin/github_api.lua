@@ -519,7 +519,14 @@ end
 function GitHubAPI:error_message(code, body)
     local data = body and self.json.decode(body)
     if type(data) == "table" and data.message then
-        return string.format("GitHub HTTP %s: %s", tostring(code), data.message)
+        local message = tostring(data.message)
+        -- "Repository creation failed." alone does not say why.
+        for _, detail in ipairs(type(data.errors) == "table" and data.errors or {}) do
+            if type(detail) == "table" and type(detail.message) == "string" then
+                message = message .. " " .. detail.message
+            end
+        end
+        return string.format("GitHub HTTP %s: %s", tostring(code), message)
     end
     return string.format("GitHub HTTP %s", tostring(code))
 end
@@ -989,6 +996,94 @@ local function normalize_repo(item)
             or "main",
         private = item.private and true or false,
     }
+end
+
+--- Create a private repository in the signed-in user's account. There is no public option.
+-- Failures return nil, message, and the HTTP status when there was a response.
+function GitHubAPI:create_repository(name, description)
+    local body = self.json.encode({ name = name, description = description, private = true })
+    local code, resp = self:request({
+        url = self:api_root() .. "/user/repos",
+        method = "POST",
+        headers = self:headers({ ["Content-Type"] = "application/json" }),
+        body = body,
+    })
+    if not code then
+        return nil, resp
+    end
+    if code ~= 201 then
+        return nil, self:error_message(code, resp), code
+    end
+    local data, err = self:decode_json(resp)
+    local repo = normalize_repo(data)
+    if not repo then
+        return nil, err or "unexpected answer from GitHub"
+    end
+    return repo
+end
+
+--- Is this a repository without a single commit? Returns nil, message, status when GitHub does not say.
+function GitHubAPI:is_empty()
+    local code, body = self:request({
+        url = self:repo_url("/commits?per_page=1"),
+        method = "GET",
+        headers = self:headers(),
+    })
+    if not code then
+        return nil, body
+    end
+    if code == 409 then
+        return true
+    end
+    if code ~= 200 then
+        return nil, self:error_message(code, body), code
+    end
+    return false -- pragma: allowlist secret
+end
+
+--- First commit of an empty repository. It has no branch yet, so none is named and GitHub creates the default one.
+function GitHubAPI:add_books_folder()
+    local body = self.json.encode({
+        message = "Add a folder for books",
+        content = Base64.encode("Put your EPUB files in this folder. "
+            .. "Pagefold and the KOReader plugin GitHub Sync pick them up from here.\n"),
+    })
+    local code, resp = self:request({
+        url = self:repo_url("/contents/" .. encode_path((self.config.epubs_path or "epubs") .. "/README.md")),
+        method = "PUT",
+        headers = self:headers({ ["Content-Type"] = "application/json" }),
+        body = body,
+    })
+    if not code then
+        return nil, resp
+    end
+    if code ~= 200 and code ~= 201 then
+        return nil, self:error_message(code, resp), code
+    end
+    return true
+end
+
+--- The GitHub App's installation in the user's own account: false if there is none, nil if GitHub does not say.
+function GitHubAPI:own_installation()
+    local user, uerr = self:get_authenticated_user()
+    if not user or not user.login then
+        return nil, uerr
+    end
+    local code, body = self:request({
+        url = self:api_root() .. "/user/installations?per_page=100",
+        method = "GET",
+        headers = self:headers(),
+    })
+    local data = code == 200 and self:decode_json(body)
+    if not data or type(data.installations) ~= "table" then
+        return nil, "unable to list installations"
+    end
+    for _, inst in ipairs(data.installations) do
+        if type(inst.account) == "table" and inst.account.login == user.login then
+            return inst
+        end
+    end
+    return false -- pragma: allowlist secret
 end
 
 function GitHubAPI:list_installation_repos()
