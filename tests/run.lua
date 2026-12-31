@@ -2645,8 +2645,9 @@ local function test_dispatcher_action_and_gesture_sync()
         plugin.ui = { menu = { registerToMainMenu = function() end } }
 
         plugin:init()
-        good = assert_eq(name .. " registered once on init", #registered, 1) and good
+        good = assert_eq(name .. " registers both on init", #registered, 2) and good
         good = assert_eq(name .. " action id", registered[1] and registered[1].id, "githubsync_sync_now") and good
+        good = assert_eq(name .. " streak event", registered[2] and registered[2].opts.event, "GitHubSyncStreak") and good
         local opts = registered[1] and registered[1].opts or {}
         good = assert_eq(name .. " category", opts.category, "none") and good
         good = assert_eq(name .. " event", opts.event, "GitHubSyncNow") and good
@@ -2873,7 +2874,7 @@ local function test_progress_dialog_native_and_fallback()
 end
 
 local function test_tools_menu_pinning_and_slim_menu()
-    local name = "tools menu pins GitHub Sync to top of page 1 and slims top-level menu to 3 items"
+    local name = "tools menu pins GitHub Sync to top of page 1 and slims top-level menu to 4 items"
     local good = true
 
     local orig_fm = package.loaded["ui/elements/filemanager_menu_order"]
@@ -2916,18 +2917,19 @@ local function test_tools_menu_pinning_and_slim_menu()
         good = assert_eq(name .. " prefilled item 1",
             items.githubsync.sub_item_table_func()[1].text, "Sign in with GitHub") and good
 
-        -- 4. Slimmed-down menu when configured: Sync now, Check for plugin update, Settings.
+        -- 4. Slimmed-down menu when configured: Sync now, Reading streak, Check for plugin update, Settings.
         plugin.loadConfig = function()
             return Config.normalize({ owner = "niklas", repo = "books", token = "ghu_real_token" })
         end
         local cfg_menu = items.githubsync.sub_item_table_func()
-        good = assert_eq(name .. " configured has 3 items", #cfg_menu, 3) and good
+        good = assert_eq(name .. " configured has 4 items", #cfg_menu, 4) and good
         good = assert_eq(name .. " configured item 1", cfg_menu[1].text, "Sync now") and good
-        good = assert_contains(name .. " configured item 2", cfg_menu[2].text_func(), "Check for plugin update") and good
-        good = assert_eq(name .. " configured item 3", cfg_menu[3].text, "Settings") and good
+        good = assert_eq(name .. " configured item 2", cfg_menu[2].text, "Reading streak") and good
+        good = assert_contains(name .. " configured item 3", cfg_menu[3].text_func(), "Check for plugin update") and good
+        good = assert_eq(name .. " configured item 4", cfg_menu[4].text, "Settings") and good
 
         -- 5. Settings contains Account & repository submenu and Diagnostics submenu.
-        local settings_items = cfg_menu[3].sub_item_table
+        local settings_items = cfg_menu[4].sub_item_table
         good = assert_eq(name .. " settings item 1 Account & repository", settings_items[1].text, "Account & repository") and good
         good = assert_eq(name .. " account submenu count", #settings_items[1].sub_item_table, 3) and good
         local by_text = {}
@@ -3262,6 +3264,62 @@ local function test_book_text_stays_quoted()
     if good then ok(name) end
 end
 
+local function test_reading_streak()
+    local name = "reading streak"
+    local Streak = require("reading_streak")
+    local function set(days)
+        local out = {}
+        for _, day in ipairs(days) do out[day] = true end
+        return out
+    end
+    -- The same days and numbers as in Pagefold's unit tests.
+    local read = set({ "2026-02-26", "2026-02-27", "2026-02-28", "2026-03-01", "2026-03-03", "2026-03-04" })
+    local good = true
+    for today, expected in pairs({ ["2026-03-04"] = "2 4 3", ["2026-03-05"] = "2 4 3", ["2026-03-06"] = "0 4 3" }) do
+        local s = Streak.summarize(read, today)
+        good = assert_eq(name .. " on " .. today, s.streak .. " " .. s.longest .. " " .. s.month, expected) and good
+    end
+    local week = {}
+    for i, entry in ipairs(Streak.summarize(read, "2026-03-05").week) do week[i] = entry.read and "x" or "." end
+    good = assert_eq(name .. " week", table.concat(week), "xxx.xx.") and good
+    good = assert_eq(name .. " empty", Streak.summarize({}, "2026-03-05").streak, 0) and good
+    good = assert_eq(name .. " new year", Streak.shift("2027-01-01", -1), "2026-12-31") and good
+    for _, at in ipairs({ 951782400, 1767182400, 1798761599 }) do
+        good = assert_eq(name .. " local day", Streak.local_day(os.date("!%Y-%m-%dT%H:%M:%SZ", at)), os.date("%Y-%m-%d", at)) and good
+    end
+
+    -- Phone days: only Pagefold's commits, kept in a file, and later only what is new.
+    local file = Fs.join(tempdir(), "streak.json")
+    local cfg = { owner = "o", repo = "r", branch = "main", metadata_path = "metadata", token = "t" }
+    local commits, urls = {}, {}
+    local function commit(message, date) return { commit = { message = message, author = { date = date } } } end
+    for i = 1, 100 do commits[i] = commit("Save iPhone reading position", "2026-03-04T12:00:00Z") end
+    commits[101] = commit("Save iPhone reading position", "2026-03-03T12:00:00Z")
+    commits[102] = commit("Save KOReader reading position", "2026-03-01T12:00:00Z")
+    local status = 200
+    local api = GitHubAPI:new(cfg, function(opts)
+        urls[#urls + 1] = opts.url
+        local page, out = tonumber(opts.url:match("[?&]page=(%d+)")), {}
+        for i = (page - 1) * 100 + 1, math.min(page * 100, #commits) do out[#out + 1] = commits[i] end
+        return status, #out > 0 and Json.encode(out) or "[]"
+    end)
+    good = assert_eq(name .. " nothing known yet", Streak.phone_days(cfg, file), nil) and good
+    good = assert_true(name .. " fetch", Streak.fetch(api, cfg, file)) and good
+    good = assert_eq(name .. " phone days", table.concat(Streak.phone_days(cfg, file).days, " "), "2026-03-03 2026-03-04") and good
+    good = assert_eq(name .. " two pages", #urls, 2) and good
+    commits = { commit("Save iPhone reading position", "2026-03-05T12:00:00Z") }
+    good = assert_true(name .. " fetch again", Streak.fetch(api, cfg, file)) and good
+    good = assert_contains(name .. " only new ones", urls[3], "since=2026-03-03T00%3A00%3A00Z") and good
+    status = 500
+    good = assert_eq(name .. " refused", Streak.fetch(api, cfg, file), nil) and good
+    good = assert_eq(name .. " kept", #Streak.phone_days(cfg, file).days, 3) and good
+    cfg.repo = "other"
+    good = assert_eq(name .. " other library", Streak.phone_days(cfg, file), nil) and good
+    good = assert_eq(name .. " no statistics", #Streak.device_days("/nonexistent/statistics.sqlite3"), 0) and good
+    if good then ok(name) end
+end
+
+test_reading_streak()
 test_book_text_stays_quoted()
 test_new_library()
 test_reading_progress()
