@@ -22,6 +22,7 @@ import threading
 import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -137,6 +138,10 @@ class MockGitHubState:
                 "default_branch": "main",
                 "commit_sha": "e2e0000000000000000000000000000000000001",
                 "files": {
+                    # Written by Pagefold: 100 seconds on 1 January 2099, so that commits before that still count.
+                    "stats/iphone/e2e/2099-01.sqlite3": (
+                        Path(__file__).parent.parent / "fixtures" / "pagefold_statistics.sqlite3"
+                    ).read_bytes(),
                     "epubs/hello-world.epub": small_epub,
                     "epubs/large-edition.epub": large_epub,
                 },

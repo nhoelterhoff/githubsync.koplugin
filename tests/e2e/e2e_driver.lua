@@ -305,7 +305,8 @@ local function run_e2e()
             )
         end,
 
-        -- The streak from KOReader's statistics and the phone's commits, which the mock dates one and two days ago.
+        -- The streak from KOReader's statistics and from the phone: the mock has commits from one and two days ago,
+        -- and a statistics file from Pagefold with 100 seconds on a day in 2099.
         function()
             local path = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
             os.remove(path)
@@ -322,10 +323,16 @@ local function run_e2e()
             Dispatcher:execute({ githubsync_streak = true })
             local shown = shown_widgets[#shown_widgets]
             local stats = shown and shown.widget.stats or {}
+            local known = require("reading_streak").phone_data(plugin:loadConfig(),
+                DataStorage:getSettingsDir() .. "/githubsync_streak.json") or { phones = {} }
+            local _, month = next(known.phones)
+            local phone_seconds = select(2, next(month and month.seconds or {}))
             capture_screenshot("06_reading_streak.png")
-            record("reading_streak", stats.streak == 5 and stats.longest == 8 and stats.today == false
+            record("reading_streak", stats.streak == 5 and stats.longest == 8
+                and stats.minutes == 5 and phone_seconds == 100 and stats.today == false
                 and shown.widget.note == nil,
-                string.format("streak=%s longest=%s note=%s", tostring(stats.streak), tostring(stats.longest),
+                string.format("streak=%s longest=%s min=%s phone=%s note=%s", tostring(stats.streak),
+                    tostring(stats.longest), tostring(stats.minutes), tostring(phone_seconds),
                     tostring(shown and shown.widget.note)))
             close_modals(fm)
             os.remove(path)

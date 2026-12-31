@@ -1005,9 +1005,9 @@ end
 function GitHubSync:onGitHubSyncStreak()
     local settings_dir = DataStorage:getSettingsDir()
     local file = Fs.join(settings_dir, "githubsync_streak.json")
-    local read, notes = {}, {}
-    local function add(days)
-        for _, day in ipairs(days) do read[day] = true end
+    local read, seconds, notes = {}, {}, {}
+    local function add(time)
+        for day, n in pairs(time) do seconds[day] = (seconds[day] or 0) + n end
     end
 
     -- KOReader keeps the last pages in memory for a while.
@@ -1015,11 +1015,11 @@ function GitHubSync:onGitHubSyncStreak()
     if statistics and type(statistics.insertDB) == "function" then
         safe_call(statistics.insertDB, statistics)
     end
-    local days = safe_call(Streak.device_days, Fs.join(settings_dir, "statistics.sqlite3"))
-    if days then
-        add(days)
+    local here = safe_call(Streak.read_seconds, Fs.join(settings_dir, "statistics.sqlite3"))
+    if here then
+        add(here)
     else
-        notes[#notes + 1] = _("KOReader's reading statistics could not be read, so days on this device are missing.")
+        notes[#notes + 1] = _("KOReader's reading statistics could not be read, so this device is missing.")
     end
 
     local engine = self:makeEngine()
@@ -1028,18 +1028,19 @@ function GitHubSync:onGitHubSyncStreak()
             local api = engine:ensure_api()
             api.timeout, api.maxtime = NOTES_PUSH_TIMEOUT, NOTES_PUSH_MAXTIME
             local ok, err = safe_call(Streak.fetch, api, engine.config, file)
-            if not ok then logger.warn("GitHub Sync: no phone days:", err) end
+            if not ok then logger.warn("GitHub Sync: no news from the phone:", err) end
         end
-        local phone = Streak.phone_days(engine.config, file)
+        local phone = Streak.phone_data(engine.config, file)
         if phone then
-            add(phone.days)
+            for _, day in ipairs(phone.days) do read[day] = true end
+            for _, month in pairs(phone.phones) do add(month.seconds) end
         else
-            notes[#notes + 1] = _("Days on your phone are missing. Open this once with Wi-Fi on.")
+            notes[#notes + 1] = _("Reading on your phone is missing. Open this once with Wi-Fi on.")
         end
     end
 
     UIManager:show(require("streak_view"):new{
-        stats = Streak.summarize(read, os.date("%Y-%m-%d")),
+        stats = Streak.summarize(read, seconds, os.date("%Y-%m-%d")),
         note = notes[1] and table.concat(notes, "\n"),
     })
     return true

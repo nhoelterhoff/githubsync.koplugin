@@ -657,10 +657,11 @@ function GitHubAPI:list_contents(path)
     return data
 end
 
---- One page of up to 100 commits that changed a path, newest first. `since` is an optional UTC time.
-function GitHubAPI:list_commits(path, since, page)
+--- One page of up to 100 commits that changed a path, newest first. `since` and `till` are optional UTC times.
+function GitHubAPI:list_commits(path, since, page, till)
     local url = self:repo_url("/commits?path=" .. url_encode(path) .. "&sha=" .. url_encode(self.config.branch)
-        .. "&per_page=100&page=" .. (page or 1) .. (since and "&since=" .. url_encode(since) or ""))
+        .. "&per_page=100&page=" .. (page or 1) .. (since and "&since=" .. url_encode(since) or "")
+        .. (till and "&until=" .. url_encode(till) or ""))
     local code, body = self:request({
         url = url,
         method = "GET",

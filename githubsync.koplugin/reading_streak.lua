@@ -1,7 +1,9 @@
 --- Days in a row with reading, on this e-reader and in Pagefold together.
 -- Pagefold counts the same way in app/js/stats.js, so that both show the same numbers.
---   E-reader: days with at least a minute in KOReader's own statistics.sqlite3.
---   Phone:    dates of the commits in which Pagefold saved a position. Found days are kept for offline use.
+--   E-reader: KOReader's own statistics.sqlite3.
+--   Phone:    Pagefold's files in the same format, stats/iphone/<device>/<month>.sqlite3. For the days before it
+--             saved time, the dates of the commits with its positions.
+-- A day counts from one minute on all devices together. What GitHub said is kept for offline use.
 local Fs = require("fsutil")
 local json = require("compat").json()
 local Streak = {}
@@ -28,8 +30,14 @@ function Streak.local_day(iso)
     return os.date("%Y-%m-%d", days * 86400 + tonumber(h) * 3600 + tonumber(min) * 60 + tonumber(s))
 end
 
---- `read` is a set of days. Today is not over, so it never breaks the streak.
-function Streak.summarize(read, today)
+--- `days` is a set of days that count anyway, `seconds` the reading time of each day. Today is not over,
+-- so it never breaks the streak.
+function Streak.summarize(days, seconds, today)
+    local read = {}
+    for day in pairs(days) do read[day] = true end
+    for day, n in pairs(seconds) do
+        if n >= MINUTE then read[day] = true end
+    end
     local function ending(day)
         local n = 0
         while read[day] do
@@ -43,63 +51,112 @@ function Streak.summarize(read, today)
         if not read[Streak.shift(day, 1)] then out.longest = math.max(out.longest, ending(day)) end
         if day:sub(1, 7) == today:sub(1, 7) then out.month = out.month + 1 end
     end
+    local time = 0
     for i = 1, 7 do
         local day = Streak.shift(today, i - 7)
         out.week[i] = { day = day, read = read[day] == true }
+        time = time + (seconds[day] or 0)
     end
+    out.minutes = math.floor(time / 60 + 0.5)
     return out
 end
 
---- Days from KOReader's statistics, as a list. Empty when they are off or were never used.
-function Streak.device_days(file)
-    if not Fs.is_file(file) then return {} end
+--- Seconds of reading for each day, from a statistics file of KOReader or Pagefold. Empty when there is none.
+function Streak.read_seconds(file)
+    local seconds = {}
+    if not Fs.is_file(file) then return seconds end
     local conn = require("lua-ljsqlite3/init").open(file)
-    local ok, rows = pcall(conn.exec, conn, string.format([[
-        SELECT strftime('%%Y-%%m-%%d', start_time, 'unixepoch', 'localtime') AS day
-        FROM page_stat_data GROUP BY day HAVING sum(duration) >= %d;]], MINUTE))
+    local ok, rows = pcall(conn.exec, conn, [[
+        SELECT strftime('%Y-%m-%d', start_time, 'unixepoch', 'localtime') AS day, sum(duration)
+        FROM page_stat_data GROUP BY day;]])
     conn:close()
     if not ok then error(rows, 0) end
-    return rows and rows[1] or {}
+    for i, day in ipairs(rows and rows[1] or {}) do
+        seconds[day] = tonumber(rows[2][i])
+    end
+    return seconds
 end
 
 local function scope(cfg)
     return table.concat({ cfg.owner, cfg.repo, cfg.branch, cfg.metadata_path }, "\n")
 end
 
---- Phone days found so far, as { scope, days }, or nil before the first request.
-function Streak.phone_days(cfg, file)
+--- What is known about the phones, or nil before the first request: `days` read, as a list,
+-- and in `phones` for each file from Pagefold its `sha` and the `seconds` of each day.
+function Streak.phone_data(cfg, file)
     if not Fs.is_file(file) then return end
     local ok, data = pcall(json.decode, Fs.read(file) or "")
-    if ok and type(data) == "table" and data.scope == scope(cfg) and type(data.days) == "table" then return data end
+    if ok and type(data) == "table" and data.scope == scope(cfg) and type(data.days) == "table"
+        and type(data.phones) == "table" then return data end
 end
 
---- Asks GitHub for new phone days and keeps them.
-function Streak.fetch(api, cfg, file)
-    local known = Streak.phone_days(cfg, file)
-    local days, seen = {}, {}
-    local function add(day)
-        if day and not seen[day] then
-            seen[day] = true
-            days[#days + 1] = day
+--- Pagefold's own statistics: a file for each phone and month. Only those that changed are loaded.
+local function fetch_time(api, cfg, file, data)
+    local root = cfg.stats_path .. "/iphone"
+    local folders, err = api:list_contents(root)
+    if not folders then return nil, err end
+    for _, folder in ipairs(folders) do
+        local months = {}
+        if folder.type == "dir" then
+            months, err = api:list_contents(root .. "/" .. folder.name)
+            if not months then return nil, err end
         end
-    end
-    for _, day in ipairs(known and known.days or {}) do add(day) end
-    table.sort(days)
-    local since = days[#days] and Streak.shift(days[#days], -1) .. "T00:00:00Z"
-    for page = 1, PAGES do
-        local commits, err = api:list_commits(cfg.metadata_path .. "/progress", since, page)
-        if not commits then return nil, err end
-        for _, item in ipairs(commits) do
-            local commit = type(item.commit) == "table" and item.commit or {}
-            -- Positions from an e-reader can arrive a day later, so their dates say nothing.
-            if tostring(commit.message):sub(1, #PHONE_COMMIT) == PHONE_COMMIT and type(commit.author) == "table" then
-                add(Streak.local_day(commit.author.date))
+        for _, month in ipairs(months) do
+            local path = root .. "/" .. folder.name .. "/" .. month.name
+            local known = data.phones[path]
+            if month.name:match("%.sqlite3$") and not (known and known.sha == month.sha) then
+                local copy = file .. ".sqlite3"
+                local ok, failure = api:download_file(path, copy)
+                if not ok then return nil, failure end
+                local read, seconds = pcall(Streak.read_seconds, copy)
+                Fs.remove(copy)
+                -- An unreadable file is not loaded again and again, and what it said before stays.
+                data.phones[path] = { sha = month.sha, seconds = read and seconds or known and known.seconds or {} }
             end
         end
-        if #commits < 100 then break end
     end
-    table.sort(days)
-    return Fs.atomic_write(file, assert(json.encode({ scope = scope(cfg), days = days })))
+    return true
+end
+
+--- Asks GitHub for what is new and keeps it.
+function Streak.fetch(api, cfg, file)
+    local data = Streak.phone_data(cfg, file) or { scope = scope(cfg), days = {}, phones = {} }
+    local ok, err = fetch_time(api, cfg, file, data)
+    if not ok then return nil, err end
+    local first -- day with saved time. Before, only the dates of the commits say when someone read.
+    for _, phone in pairs(data.phones) do
+        for day in pairs(phone.seconds) do
+            if not first or day < first then first = day end
+        end
+    end
+    if not data.complete then
+        local seen = {}
+        for _, day in ipairs(data.days) do seen[day] = true end
+        table.sort(data.days)
+        local newest = data.days[#data.days]
+        local since = newest and Streak.shift(newest, -1) .. "T00:00:00Z"
+        local till = first and Streak.shift(first, 1) .. "T23:59:59Z"
+        for page = 1, PAGES do
+            local commits, failure = api:list_commits(cfg.metadata_path .. "/progress", since, page, till)
+            if not commits then return nil, failure end
+            for _, item in ipairs(commits) do
+                local commit = type(item.commit) == "table" and item.commit or {}
+                -- Positions from an e-reader can arrive a day later, so their dates say nothing.
+                if tostring(commit.message):sub(1, #PHONE_COMMIT) == PHONE_COMMIT
+                    and type(commit.author) == "table" then
+                    local day = Streak.local_day(commit.author.date)
+                    if day and not seen[day] and (not first or day <= first) then
+                        seen[day] = true
+                        data.days[#data.days + 1] = day
+                    end
+                end
+            end
+            if #commits < 100 then break end
+        end
+        table.sort(data.days)
+        data.complete = first ~= nil
+    end
+    return Fs.atomic_write(file, assert(json.encode(data)))
 end
 
 return Streak
