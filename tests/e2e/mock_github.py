@@ -19,6 +19,7 @@ import re
 import signal
 import sys
 import threading
+import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -251,6 +252,16 @@ def make_handler(state: MockGitHubState) -> type[BaseHTTPRequestHandler]:
                             "permissions": {"admin": True, "push": True, "pull": True},
                         },
                     )
+                    return 200, {}
+
+                if rest == "/commits" and query.get("path") == ["metadata/progress"]:
+                    self._send_json(200, [
+                        {"commit": {
+                            "message": "Save iPhone reading position",
+                            "author": {"date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))},
+                        }}
+                        for days in (1, 2)
+                    ])
                     return 200, {}
 
                 if rest == "/releases/latest":

@@ -219,6 +219,7 @@ else:
         "sync_now_first",
         "luajit_hash_large_epub",
         "sync_now_idempotent",
+        "reading_streak",
         "archive_highlights_stats",
         "check_for_plugin_update",
         "check_for_plugin_update_idempotent",

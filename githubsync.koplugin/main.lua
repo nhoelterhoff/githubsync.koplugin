@@ -26,6 +26,7 @@ local Config = require("config")
 local GitHubAPI = require("github_api")
 local LibrarySetup = require("library_setup")
 local ReadingProgress = require("reading_progress")
+local Streak = require("reading_streak")
 local ProgressDialog = require("progress_dialog")
 local SyncEngine = require("sync_engine")
 local Updater = require("updater")
@@ -91,6 +92,12 @@ function GitHubSync:onDispatcherRegisterActions()
         category = "none",
         event = "GitHubSyncNow",
         title = _("GitHub Sync: Sync now"),
+        general = true,
+    })
+    Dispatcher:registerAction("githubsync_streak", {
+        category = "none",
+        event = "GitHubSyncStreak",
+        title = _("GitHub Sync: Reading streak"),
         general = true,
     })
 end
@@ -991,6 +998,50 @@ end
 
 function GitHubSync:onGitHubSyncNow()
     self:onSyncNow()
+    return true
+end
+
+--- Counts this e-reader's days from KOReader's statistics, and the phone's from GitHub when online.
+function GitHubSync:onGitHubSyncStreak()
+    local settings_dir = DataStorage:getSettingsDir()
+    local file = Fs.join(settings_dir, "githubsync_streak.json")
+    local read, notes = {}, {}
+    local function add(days)
+        for _, day in ipairs(days) do read[day] = true end
+    end
+
+    -- KOReader keeps the last pages in memory for a while.
+    local statistics = self.ui and self.ui.statistics
+    if statistics and type(statistics.insertDB) == "function" then
+        safe_call(statistics.insertDB, statistics)
+    end
+    local days = safe_call(Streak.device_days, Fs.join(settings_dir, "statistics.sqlite3"))
+    if days then
+        add(days)
+    else
+        notes[#notes + 1] = _("KOReader's reading statistics could not be read, so days on this device are missing.")
+    end
+
+    local engine = self:makeEngine()
+    if engine and Config.is_configured(engine.config) then
+        if self:isConnectedSilent() then
+            local api = engine:ensure_api()
+            api.timeout, api.maxtime = NOTES_PUSH_TIMEOUT, NOTES_PUSH_MAXTIME
+            local ok, err = safe_call(Streak.fetch, api, engine.config, file)
+            if not ok then logger.warn("GitHub Sync: no phone days:", err) end
+        end
+        local phone = Streak.phone_days(engine.config, file)
+        if phone then
+            add(phone.days)
+        else
+            notes[#notes + 1] = _("Days on your phone are missing. Open this once with Wi-Fi on.")
+        end
+    end
+
+    UIManager:show(require("streak_view"):new{
+        stats = Streak.summarize(read, os.date("%Y-%m-%d")),
+        note = notes[1] and table.concat(notes, "\n"),
+    })
     return true
 end
 
@@ -1926,6 +1977,12 @@ function GitHubSync:buildMainMenuItems()
             text = _("Sync now"),
             callback = function()
                 self:onSyncNow()
+            end,
+        }
+        items[#items + 1] = {
+            text = _("Reading streak"),
+            callback = function()
+                self:onGitHubSyncStreak()
             end,
         }
     elseif missing == "GitHub token is not set" then

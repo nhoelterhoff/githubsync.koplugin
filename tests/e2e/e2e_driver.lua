@@ -211,7 +211,7 @@ local function run_e2e()
             local menu_ok = type(root) == "table"
                 and root.sorting_hint == "tools"
                 and type(sub_items) == "table"
-                and #sub_items == 3
+                and #sub_items == 4
             local has_sync, has_update, has_settings = false, false, false -- pragma: allowlist secret
             local has_test_conn = false -- pragma: allowlist secret
             if type(sub_items) == "table" then
@@ -303,6 +303,32 @@ local function run_e2e()
                     and state.last_result:find("Downloaded 0", 1, true) ~= nil,
                 tostring(state.last_result or "missing state")
             )
+        end,
+
+        -- The streak from KOReader's statistics and the phone's commits, which the mock dates one and two days ago.
+        function()
+            local path = DataStorage:getSettingsDir() .. "/statistics.sqlite3"
+            os.remove(path)
+            local conn = require("lua-ljsqlite3/init").open(path)
+            conn:exec("CREATE TABLE page_stat_data (id_book integer, page integer, start_time integer, "
+                .. "duration integer, total_pages integer);")
+            for _, ago in ipairs({ 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15 }) do
+                conn:exec(string.format("INSERT INTO page_stat_data VALUES (1, 1, %d, 90, 10);",
+                    os.time() - ago * 86400))
+            end
+            conn:exec(string.format("INSERT INTO page_stat_data VALUES (1, 1, %d, 20, 10);", os.time()))
+            conn:close()
+            shown_widgets = {}
+            Dispatcher:execute({ githubsync_streak = true })
+            local shown = shown_widgets[#shown_widgets]
+            local stats = shown and shown.widget.stats or {}
+            capture_screenshot("06_reading_streak.png")
+            record("reading_streak", stats.streak == 5 and stats.longest == 8 and stats.today == false
+                and shown.widget.note == nil,
+                string.format("streak=%s longest=%s note=%s", tostring(stats.streak), tostring(stats.longest),
+                    tostring(shown and shown.widget.note)))
+            close_modals(fm)
+            os.remove(path)
         end,
 
         -- Step 5: Exercise highlights backup, archive-on-read (PUT + DELETE), and stats upload.
