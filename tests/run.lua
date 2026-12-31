@@ -3276,13 +3276,15 @@ local function test_reading_streak()
     local read = set({ "2026-02-26", "2026-02-27", "2026-02-28", "2026-03-01", "2026-03-03", "2026-03-04" })
     local good = true
     for today, expected in pairs({ ["2026-03-04"] = "2 4 3", ["2026-03-05"] = "2 4 3", ["2026-03-06"] = "0 4 3" }) do
-        local s = Streak.summarize(read, today)
+        local s = Streak.summarize(read, {}, today)
         good = assert_eq(name .. " on " .. today, s.streak .. " " .. s.longest .. " " .. s.month, expected) and good
     end
     local week = {}
-    for i, entry in ipairs(Streak.summarize(read, "2026-03-05").week) do week[i] = entry.read and "x" or "." end
+    for i, entry in ipairs(Streak.summarize(read, {}, "2026-03-05").week) do week[i] = entry.read and "x" or "." end
     good = assert_eq(name .. " week", table.concat(week), "xxx.xx.") and good
-    good = assert_eq(name .. " empty", Streak.summarize({}, "2026-03-05").streak, 0) and good
+    good = assert_eq(name .. " empty", Streak.summarize({}, {}, "2026-03-05").streak, 0) and good
+    local added = Streak.summarize({ ["2026-03-03"] = true }, { ["2026-03-04"] = 60, ["2026-03-05"] = 59 }, "2026-03-05")
+    good = assert_eq(name .. " time", added.streak .. " " .. added.minutes .. " " .. tostring(added.today), "2 2 false") and good
     good = assert_eq(name .. " new year", Streak.shift("2027-01-01", -1), "2026-12-31") and good
     for _, at in ipairs({ 951782400, 1767182400, 1798761599 }) do
         good = assert_eq(name .. " local day", Streak.local_day(os.date("!%Y-%m-%dT%H:%M:%SZ", at)), os.date("%Y-%m-%d", at)) and good
@@ -3290,32 +3292,51 @@ local function test_reading_streak()
 
     -- Phone days: only Pagefold's commits, kept in a file, and later only what is new.
     local file = Fs.join(tempdir(), "streak.json")
-    local cfg = { owner = "o", repo = "r", branch = "main", metadata_path = "metadata", token = "t" }
-    local commits, urls = {}, {}
+    local cfg = { owner = "o", repo = "r", branch = "main", metadata_path = "metadata", stats_path = "stats", token = "t" }
+    local commits, urls, contents = {}, {}, {}
     local function commit(message, date) return { commit = { message = message, author = { date = date } } } end
     for i = 1, 100 do commits[i] = commit("Save iPhone reading position", "2026-03-04T12:00:00Z") end
     commits[101] = commit("Save iPhone reading position", "2026-03-03T12:00:00Z")
     commits[102] = commit("Save KOReader reading position", "2026-03-01T12:00:00Z")
     local status = 200
     local api = GitHubAPI:new(cfg, function(opts)
+        local folder = opts.url:match("/contents/([^?]+)")
+        if folder then return status, Json.encode(contents[folder] or {}) end
         urls[#urls + 1] = opts.url
         local page, out = tonumber(opts.url:match("[?&]page=(%d+)")), {}
         for i = (page - 1) * 100 + 1, math.min(page * 100, #commits) do out[#out + 1] = commits[i] end
         return status, #out > 0 and Json.encode(out) or "[]"
     end)
-    good = assert_eq(name .. " nothing known yet", Streak.phone_days(cfg, file), nil) and good
+    good = assert_eq(name .. " nothing known yet", Streak.phone_data(cfg, file), nil) and good
     good = assert_true(name .. " fetch", Streak.fetch(api, cfg, file)) and good
-    good = assert_eq(name .. " phone days", table.concat(Streak.phone_days(cfg, file).days, " "), "2026-03-03 2026-03-04") and good
+    good = assert_eq(name .. " phone days", table.concat(Streak.phone_data(cfg, file).days, " "), "2026-03-03 2026-03-04") and good
     good = assert_eq(name .. " two pages", #urls, 2) and good
     commits = { commit("Save iPhone reading position", "2026-03-05T12:00:00Z") }
     good = assert_true(name .. " fetch again", Streak.fetch(api, cfg, file)) and good
     good = assert_contains(name .. " only new ones", urls[3], "since=2026-03-03T00%3A00%3A00Z") and good
     status = 500
     good = assert_eq(name .. " refused", Streak.fetch(api, cfg, file), nil) and good
-    good = assert_eq(name .. " kept", #Streak.phone_days(cfg, file).days, 3) and good
+    good = assert_eq(name .. " kept", #Streak.phone_data(cfg, file).days, 3) and good
+
+    -- Once Pagefold saves time, commits only count until that day, and only changed files are read.
+    status = 200
+    local read_seconds, reads = Streak.read_seconds, 0
+    Streak.read_seconds = function()
+        reads = reads + 1
+        return { ["2026-03-06"] = 90 }
+    end
+    contents["stats/iphone"] = { { type = "dir", name = "abc" } }
+    contents["stats/iphone/abc"] = { { type = "file", name = "2026-03.sqlite3", sha = "one" } }
+    commits = { commit("Save iPhone reading position", "2026-03-08T12:00:00Z"), commit("Save iPhone reading position", "2026-03-06T12:00:00Z") }
+    for _ = 1, 2 do good = assert_true(name .. " time", Streak.fetch(api, cfg, file)) and good end
+    Streak.read_seconds = read_seconds
+    local data = Streak.phone_data(cfg, file)
+    good = assert_eq(name .. " read once", reads, 1) and good
+    good = assert_eq(name .. " seconds", data.phones["stats/iphone/abc/2026-03.sqlite3"].seconds["2026-03-06"], 90) and good
+    good = assert_eq(name .. " late commit", table.concat(data.days, " "), "2026-03-03 2026-03-04 2026-03-05 2026-03-06") and good
     cfg.repo = "other"
-    good = assert_eq(name .. " other library", Streak.phone_days(cfg, file), nil) and good
-    good = assert_eq(name .. " no statistics", #Streak.device_days("/nonexistent/statistics.sqlite3"), 0) and good
+    good = assert_eq(name .. " other library", Streak.phone_data(cfg, file), nil) and good
+    good = assert_eq(name .. " no statistics", next(Streak.read_seconds("/nonexistent/statistics.sqlite3")), nil) and good
     if good then ok(name) end
 end
 

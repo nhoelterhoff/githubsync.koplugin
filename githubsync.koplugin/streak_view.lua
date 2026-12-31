@@ -49,6 +49,12 @@ local function days(n)
     return n == 1 and _("1 day") or T(_("%1 days"), n)
 end
 
+local function hours(minutes)
+    local h, min = math.floor(minutes / 60), minutes % 60
+    if h == 0 then return T(_("%1 min"), min) end
+    return min == 0 and T(_("%1 h"), h) or T(_("%1 h %2 min"), h, min)
+end
+
 function StreakView:init()
     local size = Screen:getSize()
     self.dimen = Geom:new{ x = 0, y = 0, w = size.w, h = size.h }
@@ -106,6 +112,8 @@ function StreakView:init()
         row(_("Longest streak"), days(s.longest)),
         gap(12),
         row(_("Read this month"), days(s.month)),
+        gap(12),
+        row(_("Last seven days"), hours(s.minutes)),
     }
     if self.note then
         table.insert(content, gap(32))
