@@ -1,114 +1,85 @@
 name: Release
 
+# Prepares a draft release when main has a version without a tag. Drafts are not public and the
+# self-updater ignores them. A maintainer publishes the draft on GitHub, which creates the tag with
+# their own account: only admins may create v* tags (tag ruleset).
 on:
   push:
-    tags:
-      - 'v*.*.*'
+    branches:
+      - main
+    paths:
+      - 'githubsync.koplugin/**'
+      - 'scripts/package.sh'
+      - '.github/workflows/release.yml'
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Semver tag to release (e.g. v0.1.0)"
-        required: true
-        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+
 jobs:
-  release:
-    name: release
+  draft:
+    name: draft
+    # The self-updater installs release tags, so only reviewed code gets one.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    # Waits for a maintainer's approval. Settings > Environments > release
-    # names the required reviewer.
-    environment: release
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Install Lua 5.4, LuaJIT, luacheck, and zip
         run: |
           sudo apt-get update
           sudo apt-get install -y lua5.4 luajit lua-check zip unzip
 
-      - name: Resolve release tag
-        id: tag
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
+      - name: Look for a version without a tag
+        id: version
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-            echo "ERROR: release tag '$TAG' must match vX.Y.Z" >&2
+          VERSION=$(sed -n 's/^ *version = "\([^"]*\)",$/\1/p' githubsync.koplugin/_meta.lua)
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "ERROR: version '$VERSION' in _meta.lua must match X.Y.Z" >&2
             exit 1
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-
-      # The self-updater installs release tags, so only reviewed code gets one.
-      - name: Require a commit that is on main
-        env:
-          TAG: ${{ steps.tag.outputs.tag }}
-        run: |
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "ERROR: $GITHUB_SHA is not on main" >&2
-            exit 1
-          fi
-          # Only an admin can create v* tags (tag ruleset), so the tag has to
-          # exist before this runs.
-          if ! TAGGED=$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}"); then
-            echo "ERROR: push the $TAG tag first; this workflow does not create tags" >&2
-            exit 1
-          fi
-          if [ "$TAGGED" != "$GITHUB_SHA" ]; then
-            echo "ERROR: $TAG does not point to $GITHUB_SHA" >&2
-            exit 1
-          fi
-
-      - name: Verify _meta.lua version matches tag
-        run: |
-          META_VERSION=$(lua5.4 -e '
-            local raw = assert(io.open("githubsync.koplugin/_meta.lua", "rb")):read("*a")
-            local v = raw:match("version%s*=%s*\"([^\"]+)\"") or raw:match("version%s*=%s*'\''([^'\'']+)'\''")
-            assert(v, "missing version in githubsync.koplugin/_meta.lua")
-            io.write(v)
-          ')
-          EXPECTED="${{ steps.tag.outputs.version }}"
-          if [ "$META_VERSION" != "$EXPECTED" ]; then
-            echo "ERROR: _meta.lua version ($META_VERSION) does not match tag version ($EXPECTED)" >&2
-            exit 1
-          fi
-          echo "Verified _meta.lua version: $META_VERSION"
+          # Exit code 2 means that there is no such tag. Anything else is a real failure.
+          STATUS=0
+          git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" || STATUS=$?
+          case "$STATUS" in
+            0) echo "v$VERSION is already released." ;;
+            2) echo "tag=v$VERSION" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$STATUS" ;;
+          esac
 
       - name: Run unit tests under Lua 5.4 and LuaJIT
+        if: steps.version.outputs.tag
         run: |
           lua5.4 tests/run.lua
           luajit tests/run.lua
 
       - name: Run luacheck
+        if: steps.version.outputs.tag
         run: luacheck githubsync.koplugin tests
 
       - name: Package plugin zip
+        if: steps.version.outputs.tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           sh scripts/package.sh
-          TAG="${{ steps.tag.outputs.tag }}"
           cp dist/githubsync.koplugin.zip "dist/githubsync.koplugin-${TAG}.zip"
 
-      - name: Create GitHub Release
+      - name: Create the draft release
+        if: steps.version.outputs.tag
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          TAG="${{ steps.tag.outputs.tag }}"
-          VERSIONED_ZIP="dist/githubsync.koplugin-${TAG}.zip"
-          GENERIC_ZIP="dist/githubsync.koplugin.zip"
-
-          # Releases are immutable: assets cannot be replaced afterwards.
+          # A draft from an earlier commit is replaced. The tag check above means none is published.
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "ERROR: a release for $TAG already exists; release a new version" >&2
-            exit 1
+            gh release delete "$TAG" --yes
           fi
-          gh release create "$TAG" "$VERSIONED_ZIP" "$GENERIC_ZIP"             --verify-tag             --title "$TAG"             --generate-notes
+          # The files go in now, because a published release is immutable.
+          gh release create "$TAG" "dist/githubsync.koplugin-${TAG}.zip" dist/githubsync.koplugin.zip \
+            --draft --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          echo "Publish $TAG at https://github.com/$GITHUB_REPOSITORY/releases" >> "$GITHUB_STEP_SUMMARY"
