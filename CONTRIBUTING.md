@@ -72,8 +72,7 @@ This writes `dist/githubsync.koplugin.zip` with `githubsync.koplugin/` at the zi
 
 ## Releasing (maintainers)
 
-1. Merge the version bump in `githubsync.koplugin/_meta.lua` into `main`.
-2. As an admin, tag that commit and push the tag: `git tag vX.Y.Z <commit> && git push origin vX.Y.Z`. Only admins can create, move or delete `v*` tags.
-3. Approve the run of the Release workflow. It waits for approval in the `release` environment.
+1. Merge the version bump in `githubsync.koplugin/_meta.lua` into `main`. The Release workflow tests the plugin and leaves a draft with the zip files under [Releases](https://github.com/nhoelterhoff/githubsync.koplugin/releases). Later changes to the plugin replace the draft until it is published.
+2. As an admin, open the draft, check the notes and choose **Publish release**. This creates the `vX.Y.Z` tag. Only admins can create, move or delete `v*` tags. Do not change the tag or the target commit in the form.
 
 Releases are immutable once published: fix a bad one by releasing a new version.
