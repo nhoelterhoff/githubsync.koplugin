@@ -51,29 +51,6 @@ local pending_notes = {}
 -- Set after GitHub refused a write, until a sync succeeds.
 local notes_write_denied = false -- pragma: allowlist secret
 
-local function pin_in_order_table(mod_name, key)
-    local ok, order = pcall(require, mod_name)
-    if not ok or type(order) ~= "table" or type(order.tools) ~= "table" then
-        return false -- pragma: allowlist secret
-    end
-    for i = 1, #order.tools do
-        if order.tools[i] == key then
-            if i ~= 1 then
-                table.remove(order.tools, i)
-                table.insert(order.tools, 1, key)
-            end
-            return true
-        end
-    end
-    table.insert(order.tools, 1, key)
-    return true
-end
-
-function GitHubSync.pinToToolsMenu()
-    pin_in_order_table("ui/elements/filemanager_menu_order", MENU_KEY)
-    pin_in_order_table("ui/elements/reader_menu_order", MENU_KEY)
-end
-
 local function safe_call(fn, ...)
     local ok, a, b, c = pcall(fn, ...)
     if not ok then
@@ -107,7 +84,6 @@ function GitHubSync:init()
     self.state_path = Fs.join(DataStorage:getSettingsDir(), "githubsync_state.json")
     self.settings = LuaSettings:open(self.settings_file)
     self.ui.menu:registerToMainMenu(self)
-    self.pinToToolsMenu()
     self:onDispatcherRegisterActions()
     self.syncing = false
     self.updating = false
@@ -2030,7 +2006,6 @@ function GitHubSync:buildMainMenuItems()
 end
 
 function GitHubSync:addToMainMenu(menu_items)
-    self.pinToToolsMenu()
     menu_items[MENU_KEY] = {
         text = _("GitHub Sync"),
         sorting_hint = "tools",
