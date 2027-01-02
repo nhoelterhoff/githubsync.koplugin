@@ -2873,34 +2873,32 @@ local function test_progress_dialog_native_and_fallback()
     if good then ok(name) end
 end
 
-local function test_tools_menu_pinning_and_slim_menu()
-    local name = "tools menu pins GitHub Sync to top of page 1 and slims top-level menu to 4 items"
+local function test_tools_menu_entry_and_slim_menu()
+    local name = "tools menu entry leaves the order to KOReader and has 4 items"
     local good = true
 
     local orig_fm = package.loaded["ui/elements/filemanager_menu_order"]
     local orig_rd = package.loaded["ui/elements/reader_menu_order"]
 
     local success, err = with_plugin(function(plugin)
-        -- 1. Safe when KOReader menu_order modules are absent.
-        package.loaded["ui/elements/filemanager_menu_order"] = nil
-        package.loaded["ui/elements/reader_menu_order"] = nil
-        local ok_missing, err_missing = pcall(plugin.pinToToolsMenu)
-        good = assert_true(name .. " missing menu_order safe", ok_missing, tostring(err_missing)) and good
-
-        -- 2. Inserts at index 1 in both filemanager and reader tools tables, idempotently.
+        -- 1. Starting the plugin leaves KOReader's own menu order alone.
         local fm_order = { tools = { "statistics", "readtimer", "calibre" } }
         local rd_order = { tools = { "statistics", "githubsync", "readtimer" } }
         package.loaded["ui/elements/filemanager_menu_order"] = fm_order
         package.loaded["ui/elements/reader_menu_order"] = rd_order
+        plugin.ui = { menu = { registerToMainMenu = function() end } }
+        package.loaded["datastorage"].getSettingsDir = function() return "/tmp" end
+        package.loaded["luasettings"].open = function()
+            return { readSetting = function() return nil end, flush = function() end }
+        end
+        plugin:init()
+        plugin:addToMainMenu({})
+        good = assert_eq(name .. " fm order unchanged",
+            table.concat(fm_order.tools, " "), "statistics readtimer calibre") and good
+        good = assert_eq(name .. " rd order unchanged",
+            table.concat(rd_order.tools, " "), "statistics githubsync readtimer") and good
 
-        plugin.pinToToolsMenu()
-        plugin.pinToToolsMenu()
-        good = assert_eq(name .. " fm index 1", fm_order.tools[1], "githubsync") and good
-        good = assert_eq(name .. " fm no duplicate", #fm_order.tools, 4) and good
-        good = assert_eq(name .. " rd moved to index 1", rd_order.tools[1], "githubsync") and good
-        good = assert_eq(name .. " rd no duplicate", #rd_order.tools, 3) and good
-
-        -- 3. Slimmed-down menu when NOT configured: create, connect, Check for plugin update, Settings.
+        -- 2. Slimmed-down menu when NOT configured: create, connect, Check for plugin update, Settings.
         plugin.loadConfig = function() return Config.normalize({}) end
         local items = {}
         plugin:addToMainMenu(items)
@@ -2917,7 +2915,7 @@ local function test_tools_menu_pinning_and_slim_menu()
         good = assert_eq(name .. " prefilled item 1",
             items.githubsync.sub_item_table_func()[1].text, "Sign in with GitHub") and good
 
-        -- 4. Slimmed-down menu when configured: Sync now, Reading streak, Check for plugin update, Settings.
+        -- 3. Slimmed-down menu when configured: Sync now, Reading streak, Check for plugin update, Settings.
         plugin.loadConfig = function()
             return Config.normalize({ owner = "niklas", repo = "books", token = "ghu_real_token" })
         end
@@ -2928,7 +2926,7 @@ local function test_tools_menu_pinning_and_slim_menu()
         good = assert_contains(name .. " configured item 3", cfg_menu[3].text_func(), "Check for plugin update") and good
         good = assert_eq(name .. " configured item 4", cfg_menu[4].text, "Settings") and good
 
-        -- 5. Settings contains Account & repository submenu and Diagnostics submenu.
+        -- 4. Settings contains Account & repository submenu and Diagnostics submenu.
         local settings_items = cfg_menu[4].sub_item_table
         good = assert_eq(name .. " settings item 1 Account & repository", settings_items[1].text, "Account & repository") and good
         good = assert_eq(name .. " account submenu count", #settings_items[1].sub_item_table, 3) and good
@@ -3391,7 +3389,7 @@ test_manual_update_ui()
 test_dispatcher_action_and_gesture_sync()
 test_updater_never_shows_commit_sha()
 test_progress_dialog_native_and_fallback()
-test_tools_menu_pinning_and_slim_menu()
+test_tools_menu_entry_and_slim_menu()
 test_device_flow_qr_size()
 
 io.stdout:write(string.format("\n%d passed, %d failed\n", passed, failed))

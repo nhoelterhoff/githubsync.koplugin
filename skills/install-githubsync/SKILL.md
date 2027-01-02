@@ -81,7 +81,7 @@ Ask the user to connect it over USB, then check the usual mount points:
 
 1. Safely eject the e-reader and restart KOReader fully.
 2. Install the [GitHub App](https://github.com/apps/koreader-github-sync/installations/new) with **Only select repositories** → `<owner>/<repo>`. Without it, private repositories return `HTTP 404` even after sign-in. Skip steps 2 and 3 when using a token.
-3. On the device, open **Tools → GitHub Sync** and tap **Sign in with GitHub**, or **Connect my library** if the repository was not prefilled. Scan the QR code (or open `github.com/login/device`), enter the code, and pick the repository if asked.
+3. On the device, open **Tools → GitHub Sync** (at the end of the **Tools** menu) and tap **Sign in with GitHub**, or **Connect my library** if the repository was not prefilled. Scan the QR code (or open `github.com/login/device`), enter the code, and pick the repository if asked.
 4. Run **Settings → Diagnostics → Test connection**, then **Sync now**.
 5. Highlight a sentence in a synced book, wait about 10 seconds, and check `notes/` on GitHub.
 
